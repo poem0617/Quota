@@ -1,5 +1,6 @@
 #include "providers.h"
 
+#include "aliyun_bss.h"
 #include "json_mini.h"
 #include "otlp_receiver.h"
 
@@ -27,6 +28,7 @@ namespace quota {
 namespace {
 
 constexpr const wchar_t* kDeepSeekCredTarget = L"QuotaMonitor/DeepSeek";
+constexpr const wchar_t* kClaudeRelayCredTarget = L"QuotaMonitor/ClaudeRelay";
 
 std::int64_t current_unix_sec() {
     using namespace std::chrono;
@@ -53,12 +55,20 @@ std::string format_number_compact(double v) {
     return std::string(buf);
 }
 
+std::string trim_copy(std::string_view s) {
+    std::size_t a = 0;
+    std::size_t b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return std::string(s.substr(a, b - a));
+}
+
 std::string provider_display_name(ipc::ProviderId id) {
     switch (id) {
         case ipc::ProviderId::Codex: return "Codex";
         case ipc::ProviderId::ClaudeCode: return "Claude Code";
         case ipc::ProviderId::Antigravity: return "Antigravity";
-        case ipc::ProviderId::DeepSeek: return "DeepSeek";
+        case ipc::ProviderId::DeepSeek: return "DeepSeek / 阿里云";
     }
     return "Quota";
 }
@@ -97,6 +107,27 @@ std::string format_local_date(std::int64_t unix_sec) {
     return std::string(buf);
 }
 
+#ifdef _WIN32
+bool cred_write_utf8(const wchar_t* target, const wchar_t* user, std::string_view value) {
+    CREDENTIALW cred{};
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = const_cast<LPWSTR>(target);
+    cred.CredentialBlobSize = static_cast<DWORD>(value.size());
+    cred.CredentialBlob = reinterpret_cast<LPBYTE>(const_cast<char*>(value.data()));
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    cred.UserName = const_cast<LPWSTR>(user);
+    return CredWriteW(&cred, 0) == TRUE;
+}
+
+std::string cred_read_utf8(const wchar_t* target) {
+    PCREDENTIALW cred = nullptr;
+    if (!CredReadW(target, CRED_TYPE_GENERIC, 0, &cred) || !cred) return {};
+    std::string out(reinterpret_cast<const char*>(cred->CredentialBlob), cred->CredentialBlobSize);
+    CredFree(cred);
+    return out;
+}
+#endif
+
 }  // namespace
 
 void ProviderManager::set_data_dir(std::filesystem::path dir) {
@@ -116,6 +147,23 @@ std::filesystem::path ProviderManager::resolve_codex_home() const {
     return std::filesystem::path(home) / ".codex";
 }
 
+bool ProviderManager::parse_aliyun_key_pair(std::string_view raw, std::string& out_id, std::string& out_secret) {
+    std::string s = trim_copy(raw);
+    if (s.rfind("aliyun:", 0) == 0) {
+        s = s.substr(7);
+    }
+    const auto sep = s.find(':');
+    if (sep == std::string::npos) return false;
+    std::string id = trim_copy(std::string_view(s).substr(0, sep));
+    std::string secret = trim_copy(std::string_view(s).substr(sep + 1));
+    if (id.empty() || secret.empty()) return false;
+    // Recognize Aliyun AccessKey IDs (typically start with LTAI) or explicit aliyun: prefix
+    if (raw.rfind("aliyun:", 0) != 0 && id.rfind("LTAI", 0) != 0) return false;
+    out_id = std::move(id);
+    out_secret = std::move(secret);
+    return true;
+}
+
 bool ProviderManager::parse_codex_usage_json(std::string_view json_text, std::int64_t now_sec,
                                              ipc::ProviderState& out) {
     json::Value root;
@@ -128,7 +176,8 @@ bool ProviderManager::parse_codex_usage_json(std::string_view json_text, std::in
     ipc::ProviderState next;
     next.updated = now_sec;
 
-    auto parse_window = [&](const json::Value* win, const std::string& group, const std::string& label) {
+    // Both 5h and 7d windows share the same group ("codex") so ui/index.html renders BOTH simultaneously!
+    auto parse_window = [&](const json::Value* win, const std::string& label) {
         if (!win || !win->is_object()) return;
         double remaining = -1.0;
         double val = 0.0;
@@ -143,13 +192,13 @@ bool ProviderManager::parse_codex_usage_json(std::string_view json_text, std::in
         if (!json::as_int64(win->find("resets_at"), reset)) {
             json::as_int64(win->find("reset"), reset);
         }
-        next.metrics.push_back(ipc::Metric{group, label, remaining, "%", reset, {}});
+        next.metrics.push_back(ipc::Metric{"codex", label, remaining, "%", reset, {}});
     };
 
     const json::Value* rl = root.find("rate_limits");
     if (!rl || !rl->is_object()) rl = &root;
-    parse_window(rl->find("primary"), "5h", "5 小时窗口");
-    parse_window(rl->find("secondary"), "7d", "7 天窗口");
+    parse_window(rl->find("primary"), "5 小时窗口");
+    parse_window(rl->find("secondary"), "7 天周额度");
 
     if (const auto* daily = root.find("daily"); daily && daily->is_array()) {
         for (const auto& item : daily->as_array()) {
@@ -222,7 +271,6 @@ bool ProviderManager::parse_codex_sessions_dir(const std::filesystem::path& sess
             json::Value row;
             if (!json::parse(line, row) || !row.is_object()) continue;
 
-            // Optional ISO timestamp prefix YYYY-MM-DD
             if (const auto* ts = row.find("timestamp"); ts && ts->is_string() && ts->as_string().size() >= 10) {
                 session_date = ts->as_string().substr(0, 10);
             }
@@ -232,7 +280,7 @@ bool ProviderManager::parse_codex_sessions_dir(const std::filesystem::path& sess
 
             if (const auto* rl = payload->find("rate_limits"); rl && rl->is_object()) {
                 file_metrics.clear();
-                auto read_win = [&](const json::Value* w, const std::string& g, const std::string& l) {
+                auto read_win = [&](const json::Value* w, const std::string& l) {
                     if (!w || !w->is_object()) return;
                     double val = 0.0;
                     double rem = -1.0;
@@ -241,10 +289,10 @@ bool ProviderManager::parse_codex_sessions_dir(const std::filesystem::path& sess
                     else return;
                     std::int64_t reset = 0;
                     if (!json::as_int64(w->find("resets_at"), reset)) json::as_int64(w->find("reset"), reset);
-                    file_metrics.push_back(ipc::Metric{g, l, rem, "%", reset, {}});
+                    file_metrics.push_back(ipc::Metric{"codex", l, rem, "%", reset, {}});
                 };
-                read_win(rl->find("primary"), "5h", "5 小时窗口");
-                read_win(rl->find("secondary"), "7d", "7 天窗口");
+                read_win(rl->find("primary"), "5 小时窗口");
+                read_win(rl->find("secondary"), "7 天周额度");
             }
 
             if (const auto* info = payload->find("info"); info && info->is_object()) {
@@ -292,9 +340,15 @@ bool ProviderManager::parse_antigravity_usage_json(std::string_view json_text, s
     ipc::ProviderState next;
     next.updated = now_sec;
 
-    const json::Value* list = root.find("models");
-    if (!list || !list->is_array()) list = root.find("quotas");
-    if (!list || !list->is_array()) list = root.find("metrics");
+    const json::Value* container = &root;
+    if (const auto* u = root.find("usage"); u && u->is_object()) container = u;
+    else if (const auto* d = root.find("data"); d && d->is_object()) container = d;
+
+    const json::Value* list = container->find("models");
+    if (!list || !list->is_array()) list = container->find("quotas");
+    if (!list || !list->is_array()) list = container->find("metrics");
+    if (!list || !list->is_array()) list = container->find("windows");
+    if (!list || !list->is_array()) list = container->find("buckets");
 
     if (list && list->is_array()) {
         for (const auto& item : list->as_array()) {
@@ -303,9 +357,10 @@ bool ProviderManager::parse_antigravity_usage_json(std::string_view json_text, s
             if (const auto* lv = item.find("label"); lv && lv->is_string()) label = lv->as_string();
             else if (const auto* nv = item.find("name"); nv && nv->is_string()) label = nv->as_string();
             else if (const auto* mv = item.find("model"); mv && mv->is_string()) label = mv->as_string();
+            else if (const auto* iv = item.find("id"); iv && iv->is_string()) label = iv->as_string();
             if (label.empty()) continue;
 
-            std::string group = label;
+            std::string group = "antigravity";
             if (const auto* g = item.find("group"); g && g->is_string() && !g->as_string().empty()) {
                 group = g->as_string();
             }
@@ -314,8 +369,14 @@ bool ProviderManager::parse_antigravity_usage_json(std::string_view json_text, s
             double v = 0.0;
             if (json::as_double(item.find("remaining_percent"), v)) {
                 pct = clamp_pct(v);
+            } else if (json::as_double(item.find("percent_left"), v)) {
+                pct = clamp_pct(v);
             } else if (json::as_double(item.find("remainingFraction"), v)) {
                 pct = clamp_pct(v * 100.0);
+            } else if (json::as_double(item.find("remaining_fraction"), v)) {
+                pct = clamp_pct(v * 100.0);
+            } else if (json::as_double(item.find("used_percent"), v)) {
+                pct = clamp_pct(100.0 - v);
             } else if (json::as_double(item.find("value"), v)) {
                 pct = clamp_pct(v);
             } else {
@@ -324,8 +385,11 @@ bool ProviderManager::parse_antigravity_usage_json(std::string_view json_text, s
 
             std::int64_t reset = 0;
             if (!json::as_int64(item.find("reset"), reset)) {
-                json::as_int64(item.find("reset_at"), reset);
+                if (!json::as_int64(item.find("reset_at"), reset)) {
+                    json::as_int64(item.find("resets_at"), reset);
+                }
             }
+            if (reset > 10'000'000'000LL) reset /= 1000;  // normalize milliseconds to seconds
             next.metrics.push_back(ipc::Metric{group, label, pct, "%", reset, {}});
         }
     }
@@ -367,7 +431,7 @@ bool ProviderManager::parse_deepseek_balance_json(std::string_view json_text, st
             continue;
         }
         const std::string sym = currency_symbol(cur->as_string());
-        next.metrics.push_back(ipc::Metric{"api", "账户余额 (" + cur->as_string() + ")", total, sym, 0, {}});
+        next.metrics.push_back(ipc::Metric{"api", "DeepSeek 余额 (" + cur->as_string() + ")", total, sym, 0, {}});
     }
 
     if (next.metrics.empty()) {
@@ -377,6 +441,39 @@ bool ProviderManager::parse_deepseek_balance_json(std::string_view json_text, st
     }
 
     out = std::move(next);
+    return true;
+}
+
+bool ProviderManager::parse_claude_relay_billing_json(std::string_view sub_json,
+                                                      std::string_view usage_json,
+                                                      std::int64_t now_sec,
+                                                      ipc::ProviderState& out) {
+    json::Value sub;
+    if (!json::parse(sub_json, sub) || !sub.is_object()) return false;
+
+    double hard_limit = 0.0;
+    if (!json::as_double(sub.find("hard_limit_usd"), hard_limit)) {
+        if (!json::as_double(sub.find("system_hard_limit_usd"), hard_limit)) {
+            return false;
+        }
+    }
+
+    double used_usd = 0.0;
+    json::Value usage;
+    if (!usage_json.empty() && json::parse(usage_json, usage) && usage.is_object()) {
+        double total_cents = 0.0;
+        if (json::as_double(usage.find("total_usage"), total_cents) && total_cents >= 0.0) {
+            used_usd = total_cents / 100.0;
+        }
+    }
+
+    const double remaining_usd = std::max(0.0, hard_limit - used_usd);
+    out.updated = now_sec;
+    out.failed = false;
+    out.error.clear();
+    out.metrics.clear();
+    out.metrics.push_back(ipc::Metric{"relay", "中转剩余额度", remaining_usd, "$", 0, {}});
+    out.metrics.push_back(ipc::Metric{"relay", "中转已用额度", used_usd, "$", 0, {}});
     return true;
 }
 
@@ -518,20 +615,14 @@ std::vector<QuotaAlert> ProviderManager::collect_new_alerts(std::int64_t now_sec
 }
 
 bool ProviderManager::save_deepseek_key(const std::string& api_key) {
-    if (api_key.empty()) return false;
+    const std::string cleaned = trim_copy(api_key);
+    if (cleaned.empty()) return false;
 #ifdef _WIN32
-    CREDENTIALW cred{};
-    cred.Type = CRED_TYPE_GENERIC;
-    cred.TargetName = const_cast<LPWSTR>(kDeepSeekCredTarget);
-    cred.CredentialBlobSize = static_cast<DWORD>(api_key.size());
-    cred.CredentialBlob = reinterpret_cast<LPBYTE>(const_cast<char*>(api_key.data()));
-    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    cred.UserName = const_cast<LPWSTR>(L"DeepSeek");
-    if (!CredWriteW(&cred, 0)) {
+    if (!cred_write_utf8(kDeepSeekCredTarget, L"DeepSeek", cleaned)) {
         return false;
     }
 #endif
-    deepseek_key_ = api_key;
+    deepseek_key_ = cleaned;
     return true;
 }
 
@@ -546,49 +637,103 @@ bool ProviderManager::delete_deepseek_key() {
 
 bool ProviderManager::load_deepseek_key() {
 #ifdef _WIN32
-    PCREDENTIALW cred = nullptr;
-    if (!CredReadW(kDeepSeekCredTarget, CRED_TYPE_GENERIC, 0, &cred) || !cred) {
-        deepseek_key_.clear();
+    deepseek_key_ = cred_read_utf8(kDeepSeekCredTarget);
+#endif
+    return !deepseek_key_.empty();
+}
+
+bool ProviderManager::save_claude_relay(const std::string& base_url, const std::string& api_key) {
+    std::string url = trim_copy(base_url);
+    std::string key = trim_copy(api_key);
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    if (url.empty() || key.empty()) return false;
+    if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) {
+        url = "https://" + url;
+    }
+    const std::string packed = url + "\n" + key;
+#ifdef _WIN32
+    if (!cred_write_utf8(kClaudeRelayCredTarget, L"ClaudeRelay", packed)) {
         return false;
     }
-    deepseek_key_.assign(reinterpret_cast<const char*>(cred->CredentialBlob), cred->CredentialBlobSize);
-    CredFree(cred);
-    return !deepseek_key_.empty();
-#else
-    return !deepseek_key_.empty();
 #endif
+    claude_relay_url_ = std::move(url);
+    claude_relay_key_ = std::move(key);
+    return true;
+}
+
+bool ProviderManager::delete_claude_relay() {
+#ifdef _WIN32
+    CredDeleteW(kClaudeRelayCredTarget, CRED_TYPE_GENERIC, 0);
+#endif
+    claude_relay_url_.clear();
+    claude_relay_key_.clear();
+    states_[static_cast<std::size_t>(ipc::ProviderId::ClaudeCode)].metrics.clear();
+    return true;
+}
+
+bool ProviderManager::load_claude_relay() {
+#ifdef _WIN32
+    const std::string packed = cred_read_utf8(kClaudeRelayCredTarget);
+    const auto nl = packed.find('\n');
+    if (nl != std::string::npos) {
+        claude_relay_url_ = packed.substr(0, nl);
+        claude_relay_key_ = packed.substr(nl + 1);
+    } else {
+        claude_relay_url_.clear();
+        claude_relay_key_.clear();
+    }
+#endif
+    return has_claude_relay();
 }
 
 HttpResponse ProviderManager::default_http_get(std::string_view url, std::string_view bearer_token) const {
     if (http_get_) return http_get_(url, bearer_token);
 #ifdef _WIN32
-    (void)url;
+    std::wstring wurl;
+    wurl.reserve(url.size());
+    for (unsigned char c : url) wurl.push_back(static_cast<wchar_t>(c));
+
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    wchar_t path[4096]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = ARRAYSIZE(host);
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = ARRAYSIZE(path);
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+        return {0, "", "invalid url"};
+    }
+
     HINTERNET hSession = WinHttpOpen(L"QuotaMonitor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return {0, "", "WinHttpOpen failed"};
 
     WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 10000);
-    HINTERNET hConnect = WinHttpConnect(hSession, L"api.deepseek.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
     if (!hConnect) {
         WinHttpCloseHandle(hSession);
         return {0, "", "WinHttpConnect failed"};
     }
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", L"/user/balance", nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            WINHTTP_FLAG_SECURE);
+    const DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hRequest) {
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return {0, "", "WinHttpOpenRequest failed"};
     }
 
-    std::wstring auth = L"Authorization: Bearer ";
-    for (unsigned char c : bearer_token) auth.push_back(static_cast<wchar_t>(c));
-    auth += L"\r\nAccept: application/json\r\n";
+    std::wstring hdrs = L"Accept: application/json\r\n";
+    if (!bearer_token.empty()) {
+        hdrs += L"Authorization: Bearer ";
+        for (unsigned char c : bearer_token) hdrs.push_back(static_cast<wchar_t>(c));
+        hdrs += L"\r\n";
+    }
 
     HttpResponse resp;
-    if (WinHttpSendRequest(hRequest, auth.c_str(), static_cast<DWORD>(auth.size()),
+    if (WinHttpSendRequest(hRequest, hdrs.c_str(), static_cast<DWORD>(hdrs.size()),
                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD status = 0;
@@ -748,12 +893,34 @@ void ProviderManager::refresh_codex(std::int64_t now_sec) {
 void ProviderManager::refresh_claude(std::int64_t now_sec) {
     auto& st = states_[static_cast<std::size_t>(ipc::ProviderId::ClaudeCode)];
     st.busy = true;
+
     if (otlp_) {
         st.daily = otlp_->daily_summary();
         st.updated = now_sec;
+    }
+
+    if (has_claude_relay()) {
+        const std::string sub_url = claude_relay_url_ + "/v1/dashboard/billing/subscription";
+        const std::string usage_url = claude_relay_url_ + "/v1/dashboard/billing/usage";
+        const HttpResponse sub_resp = default_http_get(sub_url, claude_relay_key_);
+        const HttpResponse usage_resp = default_http_get(usage_url, claude_relay_key_);
+
+        if (sub_resp.status == 200 &&
+            parse_claude_relay_billing_json(sub_resp.body,
+                                            usage_resp.status == 200 ? usage_resp.body : "",
+                                            now_sec, st)) {
+            record_hourly_observations(ipc::ProviderId::ClaudeCode, now_sec);
+            populate_hourly_arrays(ipc::ProviderId::ClaudeCode, now_sec);
+        } else {
+            st.failed = true;
+            st.error = sub_resp.error.empty() ? ("Relay HTTP " + std::to_string(sub_resp.status)) : sub_resp.error;
+        }
+    } else {
+        st.metrics.clear();
         st.failed = false;
         st.error.clear();
     }
+
     st.busy = false;
 }
 
@@ -781,14 +948,52 @@ void ProviderManager::refresh_deepseek(std::int64_t now_sec) {
         return;
     }
     st.busy = true;
-    const HttpResponse resp = default_http_get("https://api.deepseek.com/user/balance", deepseek_key_);
-    if (resp.status == 200 && !resp.body.empty() &&
-        parse_deepseek_balance_json(resp.body, now_sec, st)) {
-        record_hourly_observations(ipc::ProviderId::DeepSeek, now_sec);
-        populate_hourly_arrays(ipc::ProviderId::DeepSeek, now_sec);
+
+    std::string ak_id, ak_secret;
+    if (parse_aliyun_key_pair(deepseek_key_, ak_id, ak_secret)) {
+        const std::string nonce1 = "c" + std::to_string(now_sec);
+        const std::string nonce2 = "b" + std::to_string(now_sec);
+        const std::string coupon_url = aliyun::build_signed_bss_url(
+            ak_id, ak_secret, "QueryCashCoupons", now_sec, nonce1, {{"EffectiveOrNot", "true"}});
+        const std::string bal_url = aliyun::build_signed_bss_url(
+            ak_id, ak_secret, "QueryAccountBalance", now_sec, nonce2);
+
+        const HttpResponse c_resp = default_http_get(coupon_url, "");
+        const HttpResponse b_resp = default_http_get(bal_url, "");
+
+        ipc::ProviderState next;
+        next.updated = now_sec;
+
+        double coupon_bal = 0.0;
+        int coupon_cnt = 0;
+        if (c_resp.status == 200 && aliyun::parse_cash_coupons_json(c_resp.body, coupon_bal, coupon_cnt)) {
+            next.metrics.push_back(ipc::Metric{"api", "阿里云代金券 (" + std::to_string(coupon_cnt) + "张)", coupon_bal, "¥", 0, {}});
+        }
+
+        double cash_bal = 0.0;
+        std::string cur;
+        if (b_resp.status == 200 && aliyun::parse_account_balance_json(b_resp.body, cash_bal, cur)) {
+            next.metrics.push_back(ipc::Metric{"api", "阿里云账户余额", cash_bal, currency_symbol(cur), 0, {}});
+        }
+
+        if (!next.metrics.empty()) {
+            st = std::move(next);
+            record_hourly_observations(ipc::ProviderId::DeepSeek, now_sec);
+            populate_hourly_arrays(ipc::ProviderId::DeepSeek, now_sec);
+        } else {
+            st.failed = true;
+            st.error = "阿里云 BSS 查询失败 (请确认 RAM 已授予 AliyunBSSReadOnlyAccess)";
+        }
     } else {
-        st.failed = true;
-        st.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+        const HttpResponse resp = default_http_get("https://api.deepseek.com/user/balance", deepseek_key_);
+        if (resp.status == 200 && !resp.body.empty() &&
+            parse_deepseek_balance_json(resp.body, now_sec, st)) {
+            record_hourly_observations(ipc::ProviderId::DeepSeek, now_sec);
+            populate_hourly_arrays(ipc::ProviderId::DeepSeek, now_sec);
+        } else {
+            st.failed = true;
+            st.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+        }
     }
     st.busy = false;
 }
@@ -796,6 +1001,8 @@ void ProviderManager::refresh_deepseek(std::int64_t now_sec) {
 std::string ProviderManager::serialize_state_message_json(bool usage_on) const {
     std::ostringstream ss;
     ss << "{\"type\":\"state\",\"key\":" << (has_deepseek_key() ? "true" : "false")
+       << ",\"relay\":" << (has_claude_relay() ? "true" : "false")
+       << ",\"relayUrl\":" << json::escape_string(claude_relay_url_)
        << ",\"usage\":" << (usage_on ? "true" : "false") << ",\"data\":[";
     for (std::size_t i = 0; i < states_.size(); ++i) {
         if (i > 0) ss << ",";

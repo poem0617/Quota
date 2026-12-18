@@ -104,6 +104,7 @@ bool AppWindow::initialize() {
     log_startup("initialize: start");
     providers_.set_otlp_receiver(&otlp_);
     providers_.load_deepseek_key();
+    providers_.load_claude_relay();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -650,6 +651,24 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         {
             std::lock_guard<std::mutex> lock(providers_mu_);
             providers_.delete_deepseek_key();
+        }
+        push_state_to_ui();
+    } else if (type == "relay") {
+        const auto* u = msg.find("url");
+        const auto* k = msg.find("key");
+        bool ok = false;
+        if (u && u->is_string() && k && k->is_string()) {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            ok = providers_.save_claude_relay(u->as_string(), k->as_string());
+        }
+        post_json_to_ui(ok ? R"({"type":"relaySaved","ok":true})" : R"({"type":"relaySaved","ok":false})");
+        if (ok) {
+            trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
+        }
+    } else if (type == "forgetRelay") {
+        {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            providers_.delete_claude_relay();
         }
         push_state_to_ui();
     } else if (type == "optics") {

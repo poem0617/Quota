@@ -36,10 +36,10 @@ struct QuotaAlert {
 };
 
 // Manages the 4 quota data sources (matching ui/index.html order):
-//   0: Codex (auto-discovers CODEX_HOME / ~/.codex sessions + rate_limits, or explicit snapshot)
-//   1: Claude Code (local OTLP 7-day token summary + relay link)
+//   0: Codex (auto-discovers CODEX_HOME / ~/.codex sessions + 5h & 7d rate_limits)
+//   1: Claude Code (custom New-API/One-API relay billing balance + local OTLP 7-day token summary)
 //   2: Antigravity (`agy usage --json`)
-//   3: DeepSeek (official API balance via WinHTTP + Windows Credential Manager)
+//   3: DeepSeek / Aliyun (DeepSeek official API balance OR Aliyun BSS 300元 cash coupons + account balance)
 // Also maintains 24-hour rolling hourly trend history (history-v1.json) and low-quota alerts.
 class ProviderManager {
 public:
@@ -60,10 +60,18 @@ public:
     void refresh_all();
     void refresh_one(ipc::ProviderId id);
 
+    // DeepSeek official API key OR Aliyun RAM AccessKey ("LTAI...:Secret" / "aliyun:ID:Secret")
     bool save_deepseek_key(const std::string& api_key);
     bool delete_deepseek_key();
     bool load_deepseek_key();
     bool has_deepseek_key() const { return !deepseek_key_.empty(); }
+
+    // Claude relay (One-API / New-API compatible base URL + API key)
+    bool save_claude_relay(const std::string& base_url, const std::string& api_key);
+    bool delete_claude_relay();
+    bool load_claude_relay();
+    bool has_claude_relay() const { return !claude_relay_url_.empty() && !claude_relay_key_.empty(); }
+    const std::string& claude_relay_url() const { return claude_relay_url_; }
 
     // 24h hourly trend persistence & reset (Settings -> "清除记录")
     void load_history();
@@ -74,7 +82,7 @@ public:
 
     const std::array<ipc::ProviderState, 4>& states() const { return states_; }
 
-    // Serializes the exact `{ "type": "state", "key": ..., "usage": ..., "data": [...] }`
+    // Serializes the exact `{ "type": "state", "key": ..., "relay": ..., "usage": ..., "data": [...] }`
     // JSON message consumed by ui/index.html `receive(m)`.
     std::string serialize_state_message_json(bool usage_on) const;
 
@@ -85,6 +93,11 @@ public:
                                          ipc::ProviderState& out);
     static bool parse_antigravity_usage_json(std::string_view json_text, std::int64_t now_sec, ipc::ProviderState& out);
     static bool parse_deepseek_balance_json(std::string_view json_text, std::int64_t now_sec, ipc::ProviderState& out);
+    static bool parse_claude_relay_billing_json(std::string_view sub_json,
+                                                std::string_view usage_json,
+                                                std::int64_t now_sec,
+                                                ipc::ProviderState& out);
+    static bool parse_aliyun_key_pair(std::string_view raw, std::string& out_id, std::string& out_secret);
 
 private:
     HttpResponse default_http_get(std::string_view url, std::string_view bearer_token) const;
@@ -108,6 +121,8 @@ private:
     std::set<std::string> alerted_windows_;
     const OtlpReceiver* otlp_{nullptr};
     std::string deepseek_key_;
+    std::string claude_relay_url_;
+    std::string claude_relay_key_;
     std::string codex_snapshot_path_;
     HttpGetFn http_get_;
     ExecCommandFn exec_cmd_;

@@ -114,22 +114,25 @@ async function main() {
         data: [
           {
             updated: now,
-            metrics: [{ group: '5h', label: '5 小时窗口', value: 82, unit: '%', reset: now + 3600, hourly }],
+            metrics: [
+              { group: 'codex', label: '5 小时窗口', value: 82, unit: '%', reset: now + 3600, hourly },
+              { group: 'codex', label: '7 天周额度', value: 68, unit: '%', reset: now + 86400 * 5, hourly },
+            ],
             daily: [{ date: '2026-12-18', tokens: 4321 }],
           },
           {
             updated: now,
-            metrics: [],
+            metrics: [{ group: 'relay', label: '中转剩余额度', value: 37.5, unit: '$', reset: 0, hourly }],
             daily: [{ date: '2026-12-18', tokens: 12345 }],
           },
           {
             updated: now,
-            metrics: [{ group: 'pro', label: 'Gemini Pro', value: 65, unit: '%', reset: now + 7200, hourly }],
+            metrics: [{ group: 'antigravity', label: 'Gemini Pro', value: 65, unit: '%', reset: now + 7200, hourly }],
             daily: [],
           },
           {
             updated: now,
-            metrics: [{ group: 'api', label: '账户余额 (CNY)', value: 42.5, unit: '¥', reset: 0, hourly }],
+            metrics: [{ group: 'api', label: '阿里云代金券 (1张)', value: 268.5, unit: '¥', reset: 0, hourly }],
             daily: [],
           },
         ],
@@ -141,15 +144,19 @@ async function main() {
       throw new Error(`Expected 4 provider items in rail, got ${itemCount}`);
     }
 
-    // 3. Open detail panel via host message & verify chart + refresh button
+    // 3. Open detail panel via host message & verify BOTH 5h and 7d weekly quotas render together
     await page.evaluate(() => window.__dispatchFromHost({ type: 'detail' }));
     if (!(await page.locator('#sheet').isVisible())) {
       throw new Error('Expected detail sheet to be visible');
     }
+    const detailText = await page.locator('#sheet').innerText();
+    if (!detailText.includes('5 小时窗口') || !detailText.includes('7 天周额度')) {
+      throw new Error(`Expected Codex detail to show both 5h and 7d weekly quotas, got: ${detailText}`);
+    }
 
-    // 4. Open settings panel & verify `clear` / `usageGuide` / `guide` buttons exist
+    // 4. Open settings panel & verify `relay` / `usage` / `usageGuide` / `guide` / `clear` / `optics` buttons exist
     await page.evaluate(() => window.__dispatchFromHost({ type: 'settings' }));
-    for (const act of ['usage', 'usageGuide', 'guide', 'clear', 'optics']) {
+    for (const act of ['relay', 'usage', 'usageGuide', 'guide', 'clear', 'optics']) {
       const count = await page.locator(`#sheet [data-act="${act}"]`).count();
       if (count !== 1) {
         throw new Error(`Expected settings button data-act="${act}" to exist`);

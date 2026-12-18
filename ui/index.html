@@ -866,6 +866,8 @@ let data = names.map(() => ({ metrics: [], daily: [], busy: true })),
   alerts = true,
   approvalPopups = true,
   key = false,
+  relayOn = false,
+  relayUrl = '',
   usageOn = false;
 let mode = '',
   sel = 0,
@@ -1342,7 +1344,8 @@ function settings() {
           '</button></div>',
       )
       .join('') +
-    pair('DeepSeek 官方 API', 'key', key ? '管理密钥' : '连接') +
+    pair('DeepSeek / 阿里云代金券', 'key', key ? '管理密钥' : '连接') +
+    pair('Claude 中转站余额', 'relay', relayOn ? '管理中转' : '连接') +
     pair('Codex 和 Claude Code 审批', 'guide', '接入说明') +
     pair('Claude 本机 Token 统计', 'usage', usageOn ? '已开启' : '已关闭') +
     pair('仅接收本机用量指标', 'usageGuide', '配置说明') +
@@ -1352,15 +1355,25 @@ function settings() {
 }
 let keyPending = false;
 function focusSecret() {
-  const input = $('secret');
-  if (mode === 'key' && input && !input.readOnly && document.activeElement !== input)
+  const input = $('secret') || $('relayurl');
+  if ((mode === 'key' || mode === 'relay') && input && !input.readOnly && document.activeElement !== input)
     input.focus({ preventScroll: true });
 }
 function keyPanel() {
   return (
-    subhead('DeepSeek 密钥') +
-    '<p class="note">仅保存到 Windows 凭据管理器，用于向 api.deepseek.com 查询余额。可用 Ctrl+V 粘贴。</p><form id="keyform"><input id="secret" aria-label="API 密钥" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="300" placeholder="输入官方 API Key" required><div class="bottom">' +
+    subhead('DeepSeek / 阿里云') +
+    '<p class="note">支持 DeepSeek 官方密钥（sk-...），或阿里云费用中心只读 AccessKey（格式：LTAIxxx:AccessKeySecret，查 300 元学生代金券与余额）。仅存于 Windows 凭据管理器。</p><form id="keyform"><input id="secret" aria-label="API 密钥" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="300" placeholder="sk-... 或 LTAIxxx:Secret" required><div class="bottom">' +
     (key ? '<button type="button" data-act="forget" class="deny">删除密钥</button>' : '') +
+    '<span class="grow"></span><button type="submit" class="action">保存并查询</button></div></form><p id="msg" class="note error"></p>'
+  );
+}
+function relayPanel() {
+  return (
+    subhead('Claude 中转余额') +
+    '<p class="note">支持 New-API / One-API 等中转站（调用 /v1/dashboard/billing/subscription 与 usage）。凭据仅存于 Windows 凭据管理器。</p><form id="relayform"><input id="relayurl" aria-label="中转站地址" autocomplete="off" autocapitalize="none" spellcheck="false" type="text" maxlength="300" placeholder="https://你的中转站域名" value="' +
+    esc(relayUrl) +
+    '" required><input id="relaykey" aria-label="中转 API Key" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="300" placeholder="sk-..." style="margin-top:8px" required><div class="bottom">' +
+    (relayOn ? '<button type="button" data-act="forgetRelay" class="deny">删除中转</button>' : '') +
     '<span class="grow"></span><button type="submit" class="action">保存并查询</button></div></form><p id="msg" class="note error"></p>'
   );
 }
@@ -1427,14 +1440,14 @@ function render(animate = false) {
     commandFocused = !!previousCommand && document.activeElement === previousCommand;
   if (!down) drawRail();
   // 后台刷新不能重建正在编辑的密钥输入框。
-  if (!animate && mode === 'key' && $('secret')) {
+  if (!animate && ((mode === 'key' && $('secret')) || (mode === 'relay' && $('relayurl')))) {
     layout();
     return;
   }
   sheet.hidden = !mode;
   sheet.className = mode + (animate ? ' show' : '');
   sheet.dataset.ticketId = mode === 'approve' ? ticket.id : '';
-  sheet.innerHTML = mode ? { peek: preview, detail, settings, key: keyPanel, approve }[mode]() : '';
+  sheet.innerHTML = mode ? { peek: preview, detail, settings, key: keyPanel, relay: relayPanel, approve }[mode]() : '';
   layout();
   if (!animate) sheet.scrollTop = top;
   if (previousCommand) {
@@ -1592,6 +1605,17 @@ sheet.onchange = (e) => {
 };
 sheet.onsubmit = (e) => {
   e.preventDefault();
+  if (mode === 'relay') {
+    const u = $('relayurl'), k = $('relaykey'), form = $('relayform');
+    if (!u || !k || !form || keyPending || !u.value.trim() || !k.value.trim()) return;
+    keyPending = true;
+    u.readOnly = true;
+    k.readOnly = true;
+    form.querySelector('[type="submit"]').disabled = true;
+    $('msg').textContent = '正在保存…';
+    send('relay', { url: u.value.trim(), key: k.value.trim() });
+    return;
+  }
   const s = $('secret'), form = $('keyform');
   if (mode !== 'key' || !s || !form || keyPending || !s.value.trim()) return;
   keyPending = true;
@@ -1610,7 +1634,11 @@ sheet.onclick = (e) => {
   }
   if (a === 'close') return openPanel('');
   if (a === 'back') return openPanel('detail');
-  if (a === 'settings' || a === 'key') return openPanel(a, a === 'key' ? 3 : sel);
+  if (a === 'settings' || a === 'key' || a === 'relay') {
+    const targetIdx = a === 'key' ? 3 : a === 'relay' ? 1 : sel;
+    if (a === 'relay') send('focusKeyInput');
+    return openPanel(a, targetIdx);
+  }
   if (a === 'approval-next' && mode === 'approve' && !sending && e.isTrusted) {
     const i = queue.findIndex((q) => q.id === ticket.id);
     const q = [...queue.slice(i + 1), ...queue.slice(0, i + 1)]
@@ -1699,8 +1727,10 @@ function receive(m) {
     case 'state':
       data = m.data;
       key = m.key;
+      relayOn = !!m.relay;
+      relayUrl = m.relayUrl || '';
       usageOn = !!m.usage;
-      if (mode === 'key' || mode === 'approve' || mode === 'settings') {
+      if (mode === 'key' || mode === 'relay' || mode === 'approve' || mode === 'settings') {
         if (!down) drawRail();
         return;
       }
@@ -1731,6 +1761,20 @@ function receive(m) {
       break;
     case 'keyInputFocused':
       return focusSecret();
+    case 'relaySaved': {
+      keyPending = false;
+      if (mode !== 'relay') return;
+      const u = $('relayurl'), k = $('relaykey'), form = $('relayform');
+      if (!m.ok) {
+        if (u) u.readOnly = false;
+        if (k) k.readOnly = false;
+        if (form) form.querySelector('[type="submit"]').disabled = false;
+        if ($('msg')) $('msg').textContent = '无法保存中转配置，请检查地址与密钥';
+        return;
+      }
+      if (k) k.value = '';
+      return openPanel('detail', 1);
+    }
     case 'saved': {
       keyPending = false;
       if (mode !== 'key') return;

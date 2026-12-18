@@ -123,7 +123,7 @@ int main() {
     CHECK(ds_metrics[0].find("hourly")->as_array().size() == 24);
     CHECK(std::fabs(ds_metrics[0].find("hourly")->as_array()[23].as_number() - 42.5) < 1e-6);
 
-    // 5. Codex ~/.codex/sessions/*.jsonl auto-discovery + low-quota alert deduplication
+    // 5. Codex ~/.codex/sessions/*.jsonl auto-discovery (5h + 7d in same group!) + low-quota alert deduplication
     const auto codex_dir = std::filesystem::temp_directory_path() / "quota_codex_home_test";
     const auto sessions_dir = codex_dir / "sessions" / "2026" / "12" / "18";
     std::error_code ec;
@@ -140,9 +140,45 @@ int main() {
     pm2.refresh_one(ipc::ProviderId::Codex);
     CHECK(!pm2.states()[0].failed);
     CHECK(pm2.states()[0].metrics.size() == 2);
+    CHECK(pm2.states()[0].metrics[0].group == pm2.states()[0].metrics[1].group);  // Both 5h & 7d in same group!
     CHECK(std::fabs(pm2.states()[0].metrics[0].value - 15.0) < 1e-6);  // 100 - 85 = 15% remaining
+    CHECK(std::fabs(pm2.states()[0].metrics[1].value - 70.0) < 1e-6);  // 100 - 30 = 70% weekly remaining
     CHECK(pm2.states()[0].daily.size() == 1 && pm2.states()[0].daily[0].tokens == 4321);
     CHECK(std::filesystem::exists(codex_dir / "history-v1.json"));
+
+    // 6. Aliyun 300元 student cash coupon + account balance via BSS OpenAPI
+    ProviderManager pm_ali;
+    pm_ali.set_http_get_for_testing([&](std::string_view url, std::string_view) -> HttpResponse {
+        CHECK(url.find("https://business.aliyuncs.com/?") == 0);
+        CHECK(url.find("Signature=") != std::string_view::npos);
+        if (url.find("Action=QueryCashCoupons") != std::string_view::npos) {
+            return {200, R"({"Code":"Success","Data":{"CashCoupon":[{"Balance":"268.50","Status":"Available"}]}})", ""};
+        }
+        return {200, R"({"Code":"Success","Data":{"AvailableAmount":"12.30","Currency":"CNY"}})", ""};
+    });
+    CHECK(pm_ali.save_deepseek_key("LTAI5tTestKeyId:TestSecretValue123"));
+    pm_ali.refresh_one(ipc::ProviderId::DeepSeek);
+    CHECK(!pm_ali.states()[3].failed);
+    CHECK(pm_ali.states()[3].metrics.size() == 2);
+    CHECK(std::fabs(pm_ali.states()[3].metrics[0].value - 268.5) < 1e-6);
+    CHECK(pm_ali.states()[3].metrics[0].unit == "¥");
+    CHECK(std::fabs(pm_ali.states()[3].metrics[1].value - 12.3) < 1e-6);
+
+    // 7. Claude relay billing (/v1/dashboard/billing/subscription + usage)
+    ProviderManager pm_relay;
+    pm_relay.set_http_get_for_testing([&](std::string_view url, std::string_view bearer) -> HttpResponse {
+        CHECK(bearer == "sk-relay-test");
+        if (url.find("/v1/dashboard/billing/subscription") != std::string_view::npos) {
+            return {200, R"({"hard_limit_usd": 50.0})", ""};
+        }
+        return {200, R"({"total_usage": 1250})", ""};  // $12.50 used -> $37.50 remaining
+    });
+    CHECK(pm_relay.save_claude_relay("https://relay.example.com/", "sk-relay-test"));
+    pm_relay.refresh_one(ipc::ProviderId::ClaudeCode);
+    CHECK(!pm_relay.states()[1].failed);
+    CHECK(pm_relay.states()[1].metrics.size() == 2);
+    CHECK(std::fabs(pm_relay.states()[1].metrics[0].value - 37.5) < 1e-6);
+    CHECK(std::fabs(pm_relay.states()[1].metrics[1].value - 12.5) < 1e-6);
 
     // Low-quota alert fires once for <= 20% remaining, then deduplicates
     const auto alerts1 = pm2.collect_new_alerts(now);
