@@ -58,10 +58,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dist = 'dist/Quota'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item build/bin/Quota.exe, README.md, Guide.md, Usage.md, *-LICENSE.txt -Destination $dist
+          Copy-Item -Path 'build/bin/Quota.exe' -Destination $dist
+          Copy-Item -Path 'README.md', 'Guide.md', 'Usage.md' -Destination $dist
+          Copy-Item -Path '*-LICENSE.txt' -Destination $dist
+          Get-ChildItem -Path $dist
 
       - name: Upload Quota-Windows-x64 build artifact
         uses: actions/upload-artifact@v4
         with:
           name: Quota-Windows-x64
-          path: dist/Quota/
+          path: dist/Quota
+          if-no-files-found: error
