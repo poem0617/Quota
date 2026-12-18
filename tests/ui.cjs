@@ -8,6 +8,7 @@
  *   node tests/ui.cjs
  */
 
+const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
@@ -28,13 +29,33 @@ function loadPlaywright() {
   );
 }
 
+function findBrowserExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  ].filter(Boolean);
+  return candidates.find((p) => fs.existsSync(p));
+}
+
 async function main() {
   const { chromium } = loadPlaywright();
   const uiUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'index.html')).href;
+  const executablePath = findBrowserExecutable();
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+
+  const pageErrors = [];
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.addInitScript(() => {
       const listeners = new Map();
@@ -61,23 +82,56 @@ async function main() {
     await page.goto(uiUrl, { waitUntil: 'domcontentloaded' });
 
     // 1. Verify UI sends initial `ready` handshake
-    const sent = await page.evaluate(() => window.__sentMessages);
-    if (!sent.some((m) => m.type === 'ready')) {
+    const sent1 = await page.evaluate(() => window.__sentMessages);
+    if (!sent1.some((m) => m.type === 'ready')) {
       throw new Error('Expected UI to post `ready` message on DOMContentLoaded');
     }
 
-    // 2. Push mock host state & verify rail renders all 4 providers
+    // 2. Push host prefs, place, and state (including 24-slot hourly trend)
     await page.evaluate(() => {
       const now = Math.floor(Date.now() / 1000);
+      const hourly = Array(24).fill(null);
+      hourly[21] = 90;
+      hourly[22] = 86;
+      hourly[23] = 82;
+
+      window.__dispatchFromHost({
+        type: 'prefs',
+        wide: false,
+        used: false,
+        topmost: true,
+        alerts: true,
+        approvalPopups: true,
+        order: [0, 1, 2, 3],
+        hidden: [],
+        groups: ['', '', '', ''],
+      });
+      window.__dispatchFromHost({ type: 'place', edge: 'right', anchor: 0.5, floating: false });
       window.__dispatchFromHost({
         type: 'state',
         key: true,
         usage: true,
         data: [
-          { updated: now, metrics: [{ group: '5h', label: '5h', value: 82, unit: '%', reset: now + 3600 }], daily: [] },
-          { updated: now, metrics: [], daily: [{ date: '2026-12-18', tokens: 12345 }] },
-          { updated: now, metrics: [{ group: 'pro', label: 'Pro', value: 65, unit: '%', reset: now + 7200 }], daily: [] },
-          { updated: now, metrics: [{ group: 'api', label: '余额', value: 42.5, unit: '¥', reset: 0 }], daily: [] },
+          {
+            updated: now,
+            metrics: [{ group: '5h', label: '5 小时窗口', value: 82, unit: '%', reset: now + 3600, hourly }],
+            daily: [{ date: '2026-12-18', tokens: 4321 }],
+          },
+          {
+            updated: now,
+            metrics: [],
+            daily: [{ date: '2026-12-18', tokens: 12345 }],
+          },
+          {
+            updated: now,
+            metrics: [{ group: 'pro', label: 'Gemini Pro', value: 65, unit: '%', reset: now + 7200, hourly }],
+            daily: [],
+          },
+          {
+            updated: now,
+            metrics: [{ group: 'api', label: '账户余额 (CNY)', value: 42.5, unit: '¥', reset: 0, hourly }],
+            daily: [],
+          },
         ],
       });
     });
@@ -87,7 +141,24 @@ async function main() {
       throw new Error(`Expected 4 provider items in rail, got ${itemCount}`);
     }
 
-    // 3. Push mock approval queue & verify approval panel opens
+    // 3. Open detail panel via host message & verify chart + refresh button
+    await page.evaluate(() => window.__dispatchFromHost({ type: 'detail' }));
+    if (!(await page.locator('#sheet').isVisible())) {
+      throw new Error('Expected detail sheet to be visible');
+    }
+
+    // 4. Open settings panel & verify `clear` / `usageGuide` / `guide` buttons exist
+    await page.evaluate(() => window.__dispatchFromHost({ type: 'settings' }));
+    for (const act of ['usage', 'usageGuide', 'guide', 'clear', 'optics']) {
+      const count = await page.locator(`#sheet [data-act="${act}"]`).count();
+      if (count !== 1) {
+        throw new Error(`Expected settings button data-act="${act}" to exist`);
+      }
+    }
+
+    // 5. Close settings (wait for close spring transition), push approval queue, and verify approval UI
+    await page.evaluate(() => window.__dispatchFromHost({ type: 'close' }));
+    await page.locator('#sheet').waitFor({ state: 'hidden', timeout: 3000 });
     await page.evaluate(() => {
       window.__dispatchFromHost({
         type: 'queue',
@@ -105,12 +176,16 @@ async function main() {
       });
     });
 
-    const sheetVisible = await page.locator('#sheet').isVisible();
-    if (!sheetVisible) {
-      throw new Error('Expected approval sheet to become visible on queue popup');
+    const sheetText = await page.locator('#sheet').innerText();
+    if (!sheetText.includes('git status') || !sheetText.includes('C:/Projects/Quota')) {
+      throw new Error(`Expected approval sheet to show command and cwd, got: ${sheetText}`);
     }
 
-    console.log('tests/ui.cjs: all UI checks passed');
+    if (pageErrors.length > 0) {
+      throw new Error(`Uncaught page errors: ${pageErrors.join('; ')}`);
+    }
+
+    console.log('tests/ui.cjs: all real-browser UI checks passed (0 page errors)');
   } finally {
     await browser.close();
   }
