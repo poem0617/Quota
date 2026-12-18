@@ -8,9 +8,39 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 option(QUOTA_BUILD_GUI "Build the Windows GUI executable (Quota.exe)" ${WIN32})
+option(QUOTA_BUILD_TESTS "Build C++ unit tests" ON)
 
 # Approvals submodule (also supports standalone CMake build & CTest per Guide.md)
 add_subdirectory(approvals)
+
+# Portable OTLP local receiver & 7-day token aggregator
+add_library(quota_otlp STATIC
+    src/otlp_receiver.cpp
+)
+target_include_directories(quota_otlp PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+if(WIN32)
+    target_link_libraries(quota_otlp PRIVATE ws2_32 bcrypt)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(quota_otlp PRIVATE Threads::Threads)
+endif()
+if(MSVC)
+    target_compile_options(quota_otlp PRIVATE /W4 /utf-8 /permissive-)
+else()
+    target_compile_options(quota_otlp PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(QUOTA_BUILD_TESTS)
+    enable_testing()
+    add_executable(otlp_test tests/otlp_test.cpp)
+    target_link_libraries(otlp_test PRIVATE quota_otlp)
+    if(WIN32)
+        target_link_libraries(otlp_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME otlp_test COMMAND otlp_test)
+endif()
 
 if(QUOTA_BUILD_GUI)
     if(NOT WIN32)
@@ -24,7 +54,6 @@ if(QUOTA_BUILD_GUI)
         src/main.cpp
         src/app_window.cpp
         src/providers.cpp
-        src/otlp_receiver.cpp
         src/glass_capture.cpp
         resources/Quota.rc
     )
@@ -37,6 +66,7 @@ if(QUOTA_BUILD_GUI)
 
     target_link_libraries(Quota PRIVATE
         quota_approvals
+        quota_otlp
         "${WEBVIEW2_SDK_DIR}/build/native/x64/WebView2LoaderStatic.lib"
         user32
         shell32
