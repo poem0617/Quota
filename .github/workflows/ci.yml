@@ -51,13 +51,17 @@ jobs:
           cmake --build approvals/out
           ctest --test-dir approvals/out --output-on-failure
 
+      - name: Smoke-test Quota.exe hook mode & stage flat release folder
+        shell: pwsh
+        run: |
+          '{}' | & build/bin/Quota.exe --hook codex
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dist = 'dist/Quota'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item build/bin/Quota.exe, README.md, Guide.md, Usage.md, *-LICENSE.txt -Destination $dist
+
       - name: Upload Quota-Windows-x64 build artifact
         uses: actions/upload-artifact@v4
         with:
           name: Quota-Windows-x64
-          path: |
-            build/bin/Quota.exe
-            README.md
-            Guide.md
-            Usage.md
-            *-LICENSE.txt
+          path: dist/Quota/
