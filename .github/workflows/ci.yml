@@ -54,8 +54,8 @@ jobs:
       - name: Smoke-test Quota.exe hook mode & stage flat release folder
         shell: pwsh
         run: |
-          '{}' | & build/bin/Quota.exe --hook codex
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Start-Process -FilePath 'build/bin/Quota.exe' -ArgumentList '--hook', 'codex' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
           $dist = 'dist/Quota'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item -Path 'build/bin/Quota.exe' -Destination $dist
