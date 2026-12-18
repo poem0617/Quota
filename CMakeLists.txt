@@ -36,9 +36,10 @@ else()
     target_compile_options(quota_otlp PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-# Portable provider collectors & UI state serializer
+# Portable provider collectors, prefs store & UI state serializer
 add_library(quota_providers STATIC
     src/providers.cpp
+    src/prefs_store.cpp
 )
 target_include_directories(quota_providers PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -65,6 +66,10 @@ if(QUOTA_BUILD_TESTS)
     add_executable(providers_test tests/providers_test.cpp)
     target_link_libraries(providers_test PRIVATE quota_providers)
     add_test(NAME providers_test COMMAND providers_test)
+
+    add_executable(prefs_test tests/prefs_test.cpp)
+    target_link_libraries(prefs_test PRIVATE quota_providers)
+    add_test(NAME prefs_test COMMAND prefs_test)
 endif()
 
 if(QUOTA_BUILD_GUI)

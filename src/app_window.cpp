@@ -80,6 +80,8 @@ bool AppWindow::initialize() {
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(dir), ec);
         otlp_.set_data_dir(std::filesystem::path(dir));
+        prefs_store_.set_data_dir(std::filesystem::path(dir));
+        prefs_store_.load();
     }
     providers_.set_otlp_receiver(&otlp_);
     providers_.load_deepseek_key();
@@ -258,6 +260,12 @@ void AppWindow::push_state_to_ui() {
     post_json_to_ui(providers_.serialize_state_message_json(otlp_.is_running()));
 }
 
+void AppWindow::apply_topmost() {
+    if (!hwnd_) return;
+    const HWND z = prefs_store_.prefs().topmost ? HWND_TOPMOST : HWND_NOTOPMOST;
+    SetWindowPos(hwnd_, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 void AppWindow::handle_web_message(std::string_view utf8_json) {
     json::Value msg;
     if (!json::parse(utf8_json, msg) || !msg.is_object()) return;
@@ -266,7 +274,33 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
     const std::string& type = t->as_string();
 
     if (type == "ready") {
+        apply_topmost();
+        post_json_to_ui(prefs_store_.serialize_prefs_message());
+        post_json_to_ui(prefs_store_.serialize_place_message());
         providers_.refresh_all();
+        push_state_to_ui();
+    } else if (type == "prefs") {
+        if (prefs_store_.apply_prefs_message(utf8_json)) {
+            prefs_store_.save();
+            apply_topmost();
+        }
+    } else if (type == "edge") {
+        if (const auto* e = msg.find("edge"); e && e->is_string() && prefs_store_.set_edge(e->as_string())) {
+            prefs_store_.save();
+            post_json_to_ui(prefs_store_.serialize_place_message());
+        }
+    } else if (type == "usage") {
+        if (otlp_.is_running()) {
+            otlp_.stop();
+        } else {
+            otlp_.start(OtlpReceiver::kDefaultPort);
+        }
+        post_json_to_ui(std::string(R"({"type":"usage","on":)") + (otlp_.is_running() ? "true}" : "false}"));
+        providers_.refresh_one(ipc::ProviderId::ClaudeCode);
+        push_state_to_ui();
+    } else if (type == "clearUsage") {
+        otlp_.clear();
+        providers_.refresh_one(ipc::ProviderId::ClaudeCode);
         push_state_to_ui();
     } else if (type == "refresh") {
         std::int64_t idx = -1;

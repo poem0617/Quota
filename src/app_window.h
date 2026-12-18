@@ -15,6 +15,7 @@ using HWND = void*;
 #include "glass_capture.h"
 #include "ipc_protocol.h"
 #include "otlp_receiver.h"
+#include "prefs_store.h"
 #include "providers.h"
 
 #include <string>
@@ -42,6 +43,7 @@ private:
     void post_json_to_ui(std::string_view utf8_json);
     void handle_web_message(std::string_view utf8_json);
     void push_state_to_ui();
+    void apply_topmost();
     std::wstring load_embedded_ui_html() const;
     std::wstring data_dir_wide() const;
 
@@ -52,7 +54,7 @@ private:
 
     HINSTANCE instance_{nullptr};
     HWND hwnd_{nullptr};
-    ipc::UserPrefs prefs_{};
+    PrefsStore prefs_store_{};
     ProviderManager providers_{};
     OtlpReceiver otlp_{};
     GlassCapture glass_{};
