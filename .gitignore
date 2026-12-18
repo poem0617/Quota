@@ -1,0 +1,24 @@
+# Build outputs
+build/
+approvals/out/
+out/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# IDE & Editor
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Node / Playwright test deps
+node_modules/
+package-lock.json
+
+# OS files
+.DS_Store
+Thumbs.db
