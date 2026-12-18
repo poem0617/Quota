@@ -697,13 +697,17 @@ HttpResponse ProviderManager::default_http_get(std::string_view url, std::string
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
     wchar_t path[4096]{};
+    wchar_t extra[4096]{};
     uc.lpszHostName = host;
     uc.dwHostNameLength = ARRAYSIZE(host);
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = ARRAYSIZE(path);
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = ARRAYSIZE(extra);
     if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
         return {0, "", "invalid url"};
     }
+    const std::wstring full_path = std::wstring(path) + std::wstring(extra);
 
     HINTERNET hSession = WinHttpOpen(L"QuotaMonitor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -717,7 +721,7 @@ HttpResponse ProviderManager::default_http_get(std::string_view url, std::string
     }
 
     const DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr,
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", full_path.c_str(), nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hRequest) {
         WinHttpCloseHandle(hConnect);
@@ -900,8 +904,12 @@ void ProviderManager::refresh_claude(std::int64_t now_sec) {
     }
 
     if (has_claude_relay()) {
+        const std::string today = format_local_date(now_sec);
+        const std::string month_start = today.size() >= 7 ? (today.substr(0, 7) + "-01") : today;
+        const std::string tomorrow = format_local_date(now_sec + 86400);
         const std::string sub_url = claude_relay_url_ + "/v1/dashboard/billing/subscription";
-        const std::string usage_url = claude_relay_url_ + "/v1/dashboard/billing/usage";
+        const std::string usage_url = claude_relay_url_ + "/v1/dashboard/billing/usage?start_date=" +
+                                      month_start + "&end_date=" + tomorrow;
         const HttpResponse sub_resp = default_http_get(sub_url, claude_relay_key_);
         const HttpResponse usage_resp = default_http_get(usage_url, claude_relay_key_);
 
@@ -913,7 +921,9 @@ void ProviderManager::refresh_claude(std::int64_t now_sec) {
             populate_hourly_arrays(ipc::ProviderId::ClaudeCode, now_sec);
         } else {
             st.failed = true;
-            st.error = sub_resp.error.empty() ? ("Relay HTTP " + std::to_string(sub_resp.status)) : sub_resp.error;
+            st.error = sub_resp.error.empty()
+                           ? ("中转查询失败 (HTTP " + std::to_string(sub_resp.status) + ")，请检查中转域名与 Key")
+                           : sub_resp.error;
         }
     } else {
         st.metrics.clear();
@@ -927,14 +937,32 @@ void ProviderManager::refresh_claude(std::int64_t now_sec) {
 void ProviderManager::refresh_antigravity(std::int64_t now_sec) {
     auto& st = states_[static_cast<std::size_t>(ipc::ProviderId::Antigravity)];
     st.busy = true;
-    const CommandResult res = default_exec_command("agy usage --json");
+    CommandResult res = default_exec_command("agy usage --json");
+#ifdef _WIN32
+    if (res.exit_code != 0) {
+        const std::string local_app = env_var_utf8("LOCALAPPDATA");
+        const std::string home = env_var_utf8("USERPROFILE");
+        const std::vector<std::filesystem::path> fallbacks = {
+            std::filesystem::path(local_app) / "Programs" / "Antigravity" / "bin" / "agy.exe",
+            std::filesystem::path(local_app) / "Antigravity" / "bin" / "agy.exe",
+            std::filesystem::path(home) / ".antigravity" / "bin" / "agy.exe",
+        };
+        std::error_code ec;
+        for (const auto& p : fallbacks) {
+            if (!p.empty() && std::filesystem::exists(p, ec)) {
+                res = default_exec_command("\"" + p.string() + "\" usage --json");
+                if (res.exit_code == 0) break;
+            }
+        }
+    }
+#endif
     if (res.exit_code == 0 && !res.stdout_text.empty() &&
         parse_antigravity_usage_json(res.stdout_text, now_sec, st)) {
         record_hourly_observations(ipc::ProviderId::Antigravity, now_sec);
         populate_hourly_arrays(ipc::ProviderId::Antigravity, now_sec);
     } else {
         st.failed = true;
-        st.error = res.error.empty() ? "agy usage --json failed" : res.error;
+        st.error = "未检测到已登录的 agy 工具（请先安装并登录 Antigravity CLI）";
     }
     st.busy = false;
 }
@@ -945,6 +973,7 @@ void ProviderManager::refresh_deepseek(std::int64_t now_sec) {
         st.busy = false;
         st.failed = false;
         st.metrics.clear();
+        st.error.clear();
         return;
     }
     st.busy = true;
@@ -982,7 +1011,17 @@ void ProviderManager::refresh_deepseek(std::int64_t now_sec) {
             populate_hourly_arrays(ipc::ProviderId::DeepSeek, now_sec);
         } else {
             st.failed = true;
-            st.error = "阿里云 BSS 查询失败 (请确认 RAM 已授予 AliyunBSSReadOnlyAccess)";
+            std::string detail;
+            json::Value err;
+            const std::string& raw_err = !c_resp.body.empty() ? c_resp.body : b_resp.body;
+            if (json::parse(raw_err, err) && err.is_object()) {
+                if (const auto* m = err.find("Message"); m && m->is_string()) detail = m->as_string();
+                else if (const auto* c = err.find("Code"); c && c->is_string()) detail = c->as_string();
+            }
+            st.error = detail.empty()
+                           ? ("阿里云 BSS 查询失败 (HTTP " + std::to_string(c_resp.status ? c_resp.status : b_resp.status) +
+                              ")，请确认 RAM 已授予 AliyunBSSReadOnlyAccess")
+                           : ("阿里云返回错误：" + detail);
         }
     } else {
         const HttpResponse resp = default_http_get("https://api.deepseek.com/user/balance", deepseek_key_);
@@ -992,7 +1031,11 @@ void ProviderManager::refresh_deepseek(std::int64_t now_sec) {
             populate_hourly_arrays(ipc::ProviderId::DeepSeek, now_sec);
         } else {
             st.failed = true;
-            st.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+            if (resp.status == 401) {
+                st.error = "密钥验证失败 (401)：若查阿里云 300 元学生券，请填 RAM 的 LTAIxxx:AccessKeySecret（百炼 sk- 密钥无账单权限）";
+            } else {
+                st.error = resp.error.empty() ? ("DeepSeek 查询失败 (HTTP " + std::to_string(resp.status) + ")") : resp.error;
+            }
         }
     }
     st.busy = false;
@@ -1010,6 +1053,7 @@ std::string ProviderManager::serialize_state_message_json(bool usage_on) const {
         ss << "{\"updated\":" << st.updated
            << ",\"busy\":" << (st.busy ? "true" : "false")
            << ",\"failed\":" << (st.failed ? "true" : "false")
+           << ",\"status\":" << json::escape_string(st.error)
            << ",\"error\":" << json::escape_string(st.error)
            << ",\"metrics\":[";
         for (std::size_t j = 0; j < st.metrics.size(); ++j) {

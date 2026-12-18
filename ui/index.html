@@ -865,6 +865,7 @@ let data = names.map(() => ({ metrics: [], daily: [], busy: true })),
   topmost = true,
   alerts = true,
   approvalPopups = true,
+  autostart = false,
   key = false,
   relayOn = false,
   relayUrl = '',
@@ -1232,29 +1233,28 @@ function detail() {
   } else {
     const info = [
       '打开 Codex，使用 ChatGPT 账户登录后刷新额度。',
-      '中转额度以猫肥 AI 账户为准。命令审批可独立连接。',
+      '可连接 Claude 中转站查询余额，或开启本机 Token 统计。',
       '通过 Google 官方工具 agy 获取模型组额度。桌面版可照常使用。',
-      '在本机保存官方 API 密钥，查询可用余额、充值和赠送明细。',
+      '支持 DeepSeek 官方密钥，或阿里云只读 AccessKey（LTAIxxx:Secret）查 300 元学生券。',
     ];
-    const actions = ['重新查询', '打开猫肥 AI', '查看连接说明', key ? '管理密钥' : '连接 DeepSeek'];
+    const actions = ['重新查询', relayOn ? '管理中转' : '连接中转站', '重新查询', key ? '管理密钥' : '连接密钥'];
     content +=
       '<div class="empty"><h2>' +
       (d.busy
         ? '正在同步…'
-        : sel === 1
-          ? '余额未接入'
+        : sel === 1 && !relayOn
+          ? '连接中转站'
           : sel === 3 && !key
-            ? '连接官方账户'
+            ? '连接账户'
             : '暂时无法获取额度') +
       '</h2><p>' +
       esc(d.busy ? '正在读取可用的额度数据。' : d.status || info[sel]) +
       '</p>' +
       (!d.busy
         ? '<button class="action" data-act="' +
-          ['refresh', 'external', 'external', 'key'][sel] +
+          ['refresh', 'relay', 'refresh', 'key'][sel] +
           '">' +
           actions[sel] +
-          glyph('external', 15) +
           '</button>'
         : '') +
       '</div>';
@@ -1267,11 +1267,13 @@ function detail() {
     '<span class="grow stamp">' +
     (d.busy ? '同步中…' : d.updated ? '更新于 ' + clock(d.updated) : '尚未同步') +
     '</span>' +
+    (sel === 1 && (m || d.busy)
+      ? '<button data-act="relay">' + (relayOn ? '管理中转' : '连接中转') + '</button>' : '') +
     (sel === 3 && (m || d.busy)
-      ? '<button data-act="key">' + (key ? '管理密钥' : '连接 DeepSeek') + '</button>' : '') +
+      ? '<button data-act="key">' + (key ? '管理密钥' : '连接密钥') + '</button>' : '') +
     (m || sel === 0 || sel === 3
       ? '<button data-act="external">' +
-        ['用量页', '猫肥 AI', '连接说明', '官方平台'][sel] +
+        ['用量页', '中转控制台', '官方说明', '官方平台'][sel] +
         glyph('external', 14) +
         '</button>'
       : sel === 1
@@ -1310,6 +1312,7 @@ function settings() {
     pair('常显数值', 'wide', wide ? '已开启' : '已关闭') +
     pair('百分比口径', 'used', used ? '已用' : '剩余') +
     pair('保持置顶', 'top', topmost ? '已开启' : '已关闭') +
+    pair('开机自启动', 'autostart', autostart ? '已开启' : '已关闭') +
     pair('低额度提醒', 'alerts', alerts ? '已开启' : '已关闭') +
     pair('有审批请求时弹出', 'approval-popups', approvalPopups ? '已开启' : '已关闭') +
     '<div class="choices">' +
@@ -1518,7 +1521,7 @@ function choose(i) {
   openPanel(pending ? 'approve' : mode === 'detail' && i === sel ? '' : 'detail', i);
 }
 function persist() {
-  send('prefs', { wide, used, topmost, alerts, approvalPopups, hidden, order, groups });
+  send('prefs', { wide, used, topmost, alerts, approvalPopups, autostart, hidden, order, groups });
 }
 rail.onpointerover = (e) => {
   const b = e.target.closest('.item');
@@ -1662,6 +1665,7 @@ sheet.onclick = (e) => {
   }
   if (a === 'wide') wide = !wide;
   else if (a === 'top') topmost = !topmost;
+  else if (a === 'autostart') autostart = !autostart;
   else if (a === 'alerts') alerts = !alerts;
   else if (a === 'approval-popups') {
     approvalPopups = !approvalPopups;
@@ -1719,6 +1723,7 @@ function receive(m) {
     case 'prefs':
       ({ wide, used, topmost, alerts, order, hidden, groups } = m);
       approvalPopups = m.approvalPopups !== false;
+      autostart = !!m.autostart;
       break;
     case 'usage':
       if (!usageOn && !m.on) $('live').textContent = '无法启动统计，请检查端口';

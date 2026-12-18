@@ -154,9 +154,9 @@ async function main() {
       throw new Error(`Expected Codex detail to show both 5h and 7d weekly quotas, got: ${detailText}`);
     }
 
-    // 4. Open settings panel & verify `relay` / `usage` / `usageGuide` / `guide` / `clear` / `optics` buttons exist
+    // 4. Open settings panel & verify `autostart` / `relay` / `usage` / `usageGuide` / `guide` / `clear` / `optics` buttons exist
     await page.evaluate(() => window.__dispatchFromHost({ type: 'settings' }));
-    for (const act of ['relay', 'usage', 'usageGuide', 'guide', 'clear', 'optics']) {
+    for (const act of ['autostart', 'relay', 'usage', 'usageGuide', 'guide', 'clear', 'optics']) {
       const count = await page.locator(`#sheet [data-act="${act}"]`).count();
       if (count !== 1) {
         throw new Error(`Expected settings button data-act="${act}" to exist`);

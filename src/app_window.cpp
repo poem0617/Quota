@@ -101,6 +101,7 @@ bool AppWindow::initialize() {
         providers_.set_data_dir(std::filesystem::path(dir));
         providers_.load_history();
     }
+    sync_autostart_from_registry();
     log_startup("initialize: start");
     providers_.set_otlp_receiver(&otlp_);
     providers_.load_deepseek_key();
@@ -415,6 +416,45 @@ void AppWindow::open_local_doc(const wchar_t* filename) const {
     ShellExecuteW(nullptr, L"open", doc.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void AppWindow::sync_autostart_from_registry() {
+    HKEY hKey = nullptr;
+    bool enabled = false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) ==
+        ERROR_SUCCESS) {
+        DWORD type = 0;
+        DWORD size = 0;
+        if (RegQueryValueExW(hKey, L"QuotaMonitor", nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t)) {
+            enabled = true;
+        }
+        RegCloseKey(hKey);
+    }
+    prefs_store_.set_autostart(enabled);
+}
+
+bool AppWindow::apply_autostart(bool enable) const {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool ok = false;
+    if (enable) {
+        wchar_t exe_path[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+            const std::wstring value = L"\"" + std::wstring(exe_path) + L"\"";
+            const DWORD bytes = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+            ok = RegSetValueExW(hKey, L"QuotaMonitor", 0, REG_SZ,
+                                reinterpret_cast<const BYTE*>(value.c_str()), bytes) == ERROR_SUCCESS;
+        }
+    } else {
+        const LSTATUS st = RegDeleteValueW(hKey, L"QuotaMonitor");
+        ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+    }
+    RegCloseKey(hKey);
+    return ok;
+}
+
 void AppWindow::apply_topmost() {
     if (!hwnd_) return;
     const HWND z = prefs_store_.prefs().topmost ? HWND_TOPMOST : HWND_NOTOPMOST;
@@ -580,6 +620,7 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         if (prefs_store_.apply_prefs_message(utf8_json)) {
             prefs_store_.save();
             apply_topmost();
+            apply_autostart(prefs_store_.prefs().autostart);
         }
     } else if (type == "edge") {
         if (const auto* e = msg.find("edge"); e && e->is_string() && prefs_store_.set_edge(e->as_string())) {
@@ -708,6 +749,11 @@ LRESULT CALLBACK AppWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) {
+                post_json_to_ui(R"({"type":"close"})");
+            }
+            return 0;
         case WM_SIZE:
             if (webview_controller_) {
                 RECT bounds{};

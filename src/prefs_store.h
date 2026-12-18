@@ -26,6 +26,7 @@ public:
     bool apply_prefs_message(std::string_view utf8_json);
     bool set_edge(std::string_view edge);
     void set_anchor(double anchor);
+    void set_autostart(bool enabled) { prefs_.autostart = enabled; }
 
     const ipc::UserPrefs& prefs() const { return prefs_; }
     const WindowPlacement& placement() const { return placement_; }

@@ -35,6 +35,7 @@ bool PrefsStore::apply_prefs_message(std::string_view utf8_json) {
     if (const auto* v = root.find("topmost"); v && v->is_bool()) prefs_.topmost = v->as_bool();
     if (const auto* v = root.find("alerts"); v && v->is_bool()) prefs_.alerts = v->as_bool();
     if (const auto* v = root.find("approvalPopups"); v && v->is_bool()) prefs_.approval_popups = v->as_bool();
+    if (const auto* v = root.find("autostart"); v && v->is_bool()) prefs_.autostart = v->as_bool();
 
     if (const auto* arr = root.find("order"); arr && arr->is_array() && arr->as_array().size() == 4) {
         std::vector<int> next;
@@ -113,6 +114,7 @@ bool PrefsStore::save() const {
         << "  \"topmost\": " << (prefs_.topmost ? "true" : "false") << ",\n"
         << "  \"alerts\": " << (prefs_.alerts ? "true" : "false") << ",\n"
         << "  \"approvalPopups\": " << (prefs_.approval_popups ? "true" : "false") << ",\n"
+        << "  \"autostart\": " << (prefs_.autostart ? "true" : "false") << ",\n"
         << "  \"edge\": " << json::escape_string(placement_.edge) << ",\n"
         << "  \"anchor\": " << anchor_buf << ",\n"
         << "  \"order\": [";
@@ -145,6 +147,7 @@ std::string PrefsStore::serialize_prefs_message() const {
        << ",\"topmost\":" << (prefs_.topmost ? "true" : "false")
        << ",\"alerts\":" << (prefs_.alerts ? "true" : "false")
        << ",\"approvalPopups\":" << (prefs_.approval_popups ? "true" : "false")
+       << ",\"autostart\":" << (prefs_.autostart ? "true" : "false")
        << ",\"order\":[";
     for (std::size_t i = 0; i < prefs_.order.size(); ++i) {
         if (i > 0) ss << ",";

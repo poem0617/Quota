@@ -73,6 +73,7 @@ struct UserPrefs {
     bool topmost{true};
     bool alerts{true};
     bool approval_popups{true};
+    bool autostart{false};
     std::vector<int> order{0, 1, 2, 3};
     std::vector<int> hidden{};
     std::vector<std::string> groups{"", "", "", ""};
