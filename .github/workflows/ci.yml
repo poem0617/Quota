@@ -51,11 +51,27 @@ jobs:
           cmake --build approvals/out
           ctest --test-dir approvals/out --output-on-failure
 
-      - name: Smoke-test Quota.exe hook mode & stage flat release folder
+      - name: Smoke-test Quota.exe hook & GUI startup and stage flat release folder
         shell: pwsh
         run: |
           $p = Start-Process -FilePath 'build/bin/Quota.exe' -ArgumentList '--hook', 'codex' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+          $logFile = Join-Path $env:LOCALAPPDATA 'QuotaMonitor\startup.log'
+          if (Test-Path $logFile) { Remove-Item -Force $logFile }
+          $gui = Start-Process -FilePath 'build/bin/Quota.exe' -PassThru
+          Start-Sleep -Seconds 3
+          if ($gui.HasExited) {
+            Write-Error "Quota.exe GUI exited unexpectedly with code $($gui.ExitCode)"
+            if (Test-Path $logFile) { Get-Content $logFile }
+            exit 1
+          }
+          Stop-Process -Id $gui.Id -Force
+          if (Test-Path $logFile) {
+            Write-Host '--- startup.log ---'
+            Get-Content $logFile
+          }
+
           $dist = 'dist/Quota'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item -Path 'build/bin/Quota.exe' -Destination $dist

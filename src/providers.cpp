@@ -623,12 +623,70 @@ HttpResponse ProviderManager::default_http_get(std::string_view url, std::string
 CommandResult ProviderManager::default_exec_command(std::string_view cmd) const {
     if (exec_cmd_) return exec_cmd_(cmd);
 #ifdef _WIN32
-    std::string full(cmd);
-    FILE* pipe = _popen(full.c_str(), "r");
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        return {-1, "", "CreatePipe failed"};
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+    si.hStdInput = nullptr;
+
+    std::wstring wcmd = L"cmd.exe /C ";
+    for (unsigned char c : cmd) wcmd.push_back(static_cast<wchar_t>(c));
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        nullptr, wcmd.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(write_pipe);
+    if (!ok) {
+        CloseHandle(read_pipe);
+        return {-1, "", "CreateProcessW failed"};
+    }
+
+    std::string output;
+    char buf[2048];
+    DWORD nread = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            if (!ReadFile(read_pipe, buf, sizeof(buf), &nread, nullptr) || nread == 0) break;
+            output.append(buf, nread);
+            if (output.size() > 1024 * 1024) break;
+        } else if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+            while (PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                if (!ReadFile(read_pipe, buf, sizeof(buf), &nread, nullptr) || nread == 0) break;
+                output.append(buf, nread);
+                if (output.size() > 1024 * 1024) break;
+            }
+            break;
+        }
+    }
+
+    DWORD exit_code = 1;
+    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+    } else {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(read_pipe);
+    return {static_cast<int>(exit_code), std::move(output), ""};
 #else
     std::string full(cmd);
     FILE* pipe = popen(full.c_str(), "r");
-#endif
     if (!pipe) return {-1, "", "failed to launch command"};
     std::string output;
     char buf[1024];
@@ -636,12 +694,9 @@ CommandResult ProviderManager::default_exec_command(std::string_view cmd) const 
         output.append(buf);
         if (output.size() > 1024 * 1024) break;
     }
-#ifdef _WIN32
-    const int rc = _pclose(pipe);
-#else
     const int rc = pclose(pipe);
-#endif
     return {rc, std::move(output), ""};
+#endif
 }
 
 void ProviderManager::refresh_all() {

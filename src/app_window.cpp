@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace quota {
@@ -27,6 +29,7 @@ constexpr UINT kMsgTrayCallback = WM_APP + 1;
 constexpr UINT kMsgApprovalQueue = WM_APP + 2;
 constexpr UINT kMsgGlassFrame = WM_APP + 3;
 constexpr UINT kMsgGlassError = WM_APP + 4;
+constexpr UINT kMsgProvidersUpdated = WM_APP + 5;
 constexpr UINT_PTR kRefreshTimerId = 1;
 constexpr UINT kRefreshIntervalMs = 5 * 60 * 1000;
 
@@ -61,6 +64,9 @@ std::string wide_to_utf8(std::wstring_view ws) {
 AppWindow::AppWindow(HINSTANCE instance) : instance_(instance) {}
 
 AppWindow::~AppWindow() {
+#ifdef _WIN32
+    shutting_down_.store(true);
+#endif
     glass_.stop();
     approvals_.stop();
     otlp_.stop();
@@ -95,6 +101,7 @@ bool AppWindow::initialize() {
         providers_.set_data_dir(std::filesystem::path(dir));
         providers_.load_history();
     }
+    log_startup("initialize: start");
     providers_.set_otlp_receiver(&otlp_);
     providers_.load_deepseek_key();
 
@@ -106,6 +113,7 @@ bool AppWindow::initialize() {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kWindowClassName;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        log_startup("initialize: RegisterClassExW failed");
         return false;
     }
 
@@ -122,7 +130,13 @@ bool AppWindow::initialize() {
         nullptr,
         instance_,
         this);
-    if (!hwnd_) return false;
+    if (!hwnd_) {
+        log_startup("initialize: CreateWindowExW failed");
+        return false;
+    }
+
+    const MARGINS margins{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(hwnd_, &margins);
 
     WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
     init_tray_icon();
@@ -153,7 +167,14 @@ bool AppWindow::initialize() {
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd_);
 
-    return init_webview2();
+    const bool ok = init_webview2();
+    if (!ok) {
+        log_startup("initialize: CreateCoreWebView2EnvironmentWithOptions failed");
+        MessageBoxW(nullptr,
+                    L"无法初始化 Microsoft Edge WebView2 运行时。\n请确认已安装 WebView2 Runtime 后重试。",
+                    L"Quota 额度助手", MB_OK | MB_ICONERROR);
+    }
+    return ok;
 #else
     return false;
 #endif
@@ -244,13 +265,24 @@ bool AppWindow::init_webview2() {
         nullptr,
         Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
-                if (FAILED(result) || !env) return result;
+                if (FAILED(result) || !env) {
+                    log_startup("init_webview2: environment callback failed");
+                    MessageBoxW(nullptr,
+                                L"WebView2 环境创建失败，请检查 Microsoft Edge WebView2 运行时是否正常安装。",
+                                L"Quota 额度助手", MB_OK | MB_ICONERROR);
+                    return result;
+                }
+                log_startup("init_webview2: environment ready");
                 webview_env_ = env;
                 return env->CreateCoreWebView2Controller(
                     hwnd_,
                     Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                         [this](HRESULT ctrl_hr, ICoreWebView2Controller* controller) -> HRESULT {
-                            if (FAILED(ctrl_hr) || !controller) return ctrl_hr;
+                            if (FAILED(ctrl_hr) || !controller) {
+                                log_startup("init_webview2: controller callback failed");
+                                return ctrl_hr;
+                            }
+                            log_startup("init_webview2: controller ready");
                             webview_controller_ = controller;
                             webview_controller_->get_CoreWebView2(&webview_);
 
@@ -264,6 +296,7 @@ bool AppWindow::init_webview2() {
                             RECT bounds{};
                             GetClientRect(hwnd_, &bounds);
                             webview_controller_->put_Bounds(bounds);
+                            webview_controller_->put_IsVisible(TRUE);
 
                             if (webview_) {
                                 EventRegistrationToken token{};
@@ -282,7 +315,10 @@ bool AppWindow::init_webview2() {
 
                                 const std::wstring html = load_embedded_ui_html();
                                 if (!html.empty()) {
+                                    log_startup("init_webview2: NavigateToString");
                                     webview_->NavigateToString(html.c_str());
+                                } else {
+                                    log_startup("init_webview2: embedded UI resource 101 empty!");
                                 }
                             }
                             return S_OK;
@@ -293,6 +329,13 @@ bool AppWindow::init_webview2() {
     return SUCCEEDED(hr);
 }
 
+void AppWindow::log_startup(std::string_view line) const {
+    const std::wstring dir = data_dir_wide();
+    if (dir.empty()) return;
+    std::ofstream out(std::filesystem::path(dir) / "startup.log", std::ios::app);
+    if (out) out << line << "\n";
+}
+
 void AppWindow::post_json_to_ui(std::string_view utf8_json) {
     if (!webview_) return;
     const std::wstring wjson = utf8_to_wide(utf8_json);
@@ -300,13 +343,40 @@ void AppWindow::post_json_to_ui(std::string_view utf8_json) {
 }
 
 void AppWindow::push_state_to_ui() {
-    post_json_to_ui(providers_.serialize_state_message_json(otlp_.is_running()));
+    std::string state_json;
+    {
+        std::lock_guard<std::mutex> lock(providers_mu_);
+        state_json = providers_.serialize_state_message_json(otlp_.is_running());
+    }
+    post_json_to_ui(state_json);
     check_and_notify_alerts();
+}
+
+void AppWindow::trigger_async_refresh(int provider_index) {
+    std::thread([this, provider_index]() {
+        if (shutting_down_.load()) return;
+        {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            if (provider_index >= 0 && provider_index < 4) {
+                providers_.refresh_one(static_cast<ipc::ProviderId>(provider_index));
+            } else {
+                providers_.refresh_all();
+            }
+        }
+        if (!shutting_down_.load() && hwnd_) {
+            PostMessageW(hwnd_, kMsgProvidersUpdated, 0, 0);
+        }
+    }).detach();
 }
 
 void AppWindow::check_and_notify_alerts() {
     if (!prefs_store_.prefs().alerts) return;
-    for (const auto& a : providers_.collect_new_alerts()) {
+    std::vector<QuotaAlert> alerts;
+    {
+        std::lock_guard<std::mutex> lock(providers_mu_);
+        alerts = providers_.collect_new_alerts();
+    }
+    for (const auto& a : alerts) {
         show_tray_notification(a.title, a.body);
     }
 }
@@ -370,8 +440,16 @@ void AppWindow::apply_region_message(std::string_view utf8_json) {
             glass_rects.push_back(CaptureRect{static_cast<int>(x), static_cast<int>(y),
                                               static_cast<int>(w), static_cast<int>(h)});
         }
-        HRGN r = CreateRectRgn(static_cast<int>(x), static_cast<int>(y),
-                               static_cast<int>(x + w), static_cast<int>(y + h));
+        std::int64_t radius = 0;
+        if (arr.as_array().size() >= 5) {
+            json::as_int64(&arr.as_array()[4], radius);
+        }
+        HRGN r = radius > 0
+                     ? CreateRoundRectRgn(static_cast<int>(x), static_cast<int>(y),
+                                          static_cast<int>(x + w + 1), static_cast<int>(y + h + 1),
+                                          static_cast<int>(radius * 2), static_cast<int>(radius * 2))
+                     : CreateRectRgn(static_cast<int>(x), static_cast<int>(y),
+                                     static_cast<int>(x + w), static_cast<int>(y + h));
         if (!combined) {
             combined = r;
         } else {
@@ -480,11 +558,12 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
     const std::string& type = t->as_string();
 
     if (type == "ready") {
+        log_startup("handle_web_message: ready");
         apply_topmost();
         post_json_to_ui(prefs_store_.serialize_prefs_message());
         post_json_to_ui(prefs_store_.serialize_place_message());
-        providers_.refresh_all();
         push_state_to_ui();
+        trigger_async_refresh(-1);
         const auto q = approvals_.snapshot();
         if (!q.empty()) {
             post_json_to_ui(approvals::serialize_queue_message_json(q, true, true));
@@ -526,13 +605,14 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
             otlp_.start(OtlpReceiver::kDefaultPort);
         }
         post_json_to_ui(std::string(R"({"type":"usage","on":)") + (otlp_.is_running() ? "true}" : "false}"));
-        providers_.refresh_one(ipc::ProviderId::ClaudeCode);
-        push_state_to_ui();
+        trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
     } else if (type == "clear" || type == "clearUsage") {
-        providers_.clear_history();
+        {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            providers_.clear_history();
+        }
         otlp_.clear();
-        providers_.refresh_one(ipc::ProviderId::ClaudeCode);
-        push_state_to_ui();
+        trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
     } else if (type == "external") {
         std::int64_t idx = -1;
         if (json::as_int64(msg.find("i"), idx)) {
@@ -551,21 +631,26 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
     } else if (type == "refresh") {
         std::int64_t idx = -1;
         if (json::as_int64(msg.find("i"), idx) && idx >= 0 && idx < 4) {
-            providers_.refresh_one(static_cast<ipc::ProviderId>(idx));
+            trigger_async_refresh(static_cast<int>(idx));
         } else {
-            providers_.refresh_all();
+            trigger_async_refresh(-1);
         }
-        push_state_to_ui();
     } else if (type == "key") {
         const auto* v = msg.find("value");
-        const bool ok = v && v->is_string() && providers_.save_deepseek_key(v->as_string());
+        bool ok = false;
+        if (v && v->is_string()) {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            ok = providers_.save_deepseek_key(v->as_string());
+        }
         post_json_to_ui(ok ? R"({"type":"saved","ok":true})" : R"({"type":"saved","ok":false})");
         if (ok) {
-            providers_.refresh_one(ipc::ProviderId::DeepSeek);
-            push_state_to_ui();
+            trigger_async_refresh(static_cast<int>(ipc::ProviderId::DeepSeek));
         }
     } else if (type == "forget") {
-        providers_.delete_deepseek_key();
+        {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            providers_.delete_deepseek_key();
+        }
         push_state_to_ui();
     } else if (type == "optics") {
         const auto* en = msg.find("enable");
@@ -613,8 +698,7 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_TIMER:
             if (wp == kRefreshTimerId) {
-                providers_.refresh_all();
-                push_state_to_ui();
+                trigger_async_refresh(-1);
             }
             return 0;
         case WM_WTSSESSION_CHANGE:
@@ -638,6 +722,9 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgGlassError:
             post_json_to_ui(R"({"type":"glassError","on":false,"epoch":0,"error":true})");
             return 0;
+        case kMsgProvidersUpdated:
+            push_state_to_ui();
+            return 0;
         case kMsgTrayCallback:
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                 show_tray_menu();
@@ -651,8 +738,7 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     ShowWindow(hwnd_, IsWindowVisible(hwnd_) ? SW_HIDE : SW_SHOWNOACTIVATE);
                     return 0;
                 case kCmdRefreshAll:
-                    providers_.refresh_all();
-                    push_state_to_ui();
+                    trigger_async_refresh(-1);
                     return 0;
                 case kCmdApprovals:
                     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);

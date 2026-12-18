@@ -46,6 +46,8 @@ private:
     void post_json_to_ui(std::string_view utf8_json);
     void handle_web_message(std::string_view utf8_json);
     void push_state_to_ui();
+    void trigger_async_refresh(int provider_index = -1);
+    void log_startup(std::string_view line) const;
     void check_and_notify_alerts();
     void show_tray_notification(std::string_view title_utf8, std::string_view body_utf8);
     void open_external_url(int provider_index);
@@ -61,6 +63,8 @@ private:
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> webview_controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     bool tray_added_{false};
+    std::atomic<bool> shutting_down_{false};
+    std::mutex providers_mu_;
     std::mutex pending_mu_;
     std::string pending_queue_json_;
     std::optional<GlassFrame> pending_glass_frame_;
