@@ -132,9 +132,9 @@ bool ProviderManager::parse_antigravity_usage_json(std::string_view json_text, s
         for (const auto& item : list->as_array()) {
             if (!item.is_object()) continue;
             std::string label;
-            if (const auto* v = item.find("label"); v && v->is_string()) label = v->as_string();
-            else if (const auto* v = item.find("name"); v && v->is_string()) label = v->as_string();
-            else if (const auto* v = item.find("model"); v && v->is_string()) label = v->as_string();
+            if (const auto* lv = item.find("label"); lv && lv->is_string()) label = lv->as_string();
+            else if (const auto* nv = item.find("name"); nv && nv->is_string()) label = nv->as_string();
+            else if (const auto* mv = item.find("model"); mv && mv->is_string()) label = mv->as_string();
             if (label.empty()) continue;
 
             std::string group = label;

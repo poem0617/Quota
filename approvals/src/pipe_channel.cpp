@@ -116,6 +116,7 @@ int run_hook_cli(Source source, std::string_view pipe_name, std::uint32_t timeou
     }
     return 0;
 #else
+    (void)source;
     (void)pipe_name;
     (void)timeout_ms;
     return 0;

@@ -47,8 +47,10 @@ cmake -S $Root -B $BuildDir -G Ninja `
     "-DCMAKE_BUILD_TYPE=$Config" `
     "-DWEBVIEW2_SDK_DIR=$WebView2Dir" `
     "-DNLOHMANN_JSON_INCLUDE_DIR=$JsonDir/include"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Building Quota..."
 cmake --build $BuildDir
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Build complete. Artifacts are in: $(Join-Path $BuildDir 'bin')"
