@@ -104,8 +104,11 @@ bool AppWindow::initialize() {
     sync_autostart_from_registry();
     log_startup("initialize: start");
     providers_.set_otlp_receiver(&otlp_);
-    providers_.load_deepseek_key();
+    providers_.set_claude_sources(prefs_store_.prefs().claude_sub_enabled,
+                                  prefs_store_.prefs().claude_relay_enabled);
+    providers_.load_deepseek_accounts();
     providers_.load_claude_relay();
+    providers_.load_claude_oauth_token();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -399,9 +402,20 @@ void AppWindow::show_tray_notification(std::string_view title_utf8, std::string_
 }
 
 void AppWindow::open_external_url(int provider_index) {
+    if (provider_index == 1) {
+        std::wstring url = L"https://claude.ai/settings/usage";
+        {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            if (providers_.claude_relay_enabled() && providers_.has_claude_relay()) {
+                url = utf8_to_wide(providers_.claude_relay_url());
+            }
+        }
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
     static constexpr const wchar_t* kUrls[4] = {
         L"https://chatgpt.com/codex",
-        L"https://maofei.ai",
+        L"https://claude.ai/settings/usage",
         L"https://antigravity.google",
         L"https://platform.deepseek.com",
     };
@@ -617,10 +631,22 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
     } else if (type == "drop") {
         snap_to_nearest_edge();
     } else if (type == "prefs") {
+        const bool old_sub = prefs_store_.prefs().claude_sub_enabled;
+        const bool old_relay = prefs_store_.prefs().claude_relay_enabled;
         if (prefs_store_.apply_prefs_message(utf8_json)) {
             prefs_store_.save();
             apply_topmost();
             apply_autostart(prefs_store_.prefs().autostart);
+            const bool new_sub = prefs_store_.prefs().claude_sub_enabled;
+            const bool new_relay = prefs_store_.prefs().claude_relay_enabled;
+            if (old_sub != new_sub || old_relay != new_relay) {
+                {
+                    std::lock_guard<std::mutex> lock(providers_mu_);
+                    providers_.set_claude_sources(new_sub, new_relay);
+                }
+                push_state_to_ui();
+                trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
+            }
         }
     } else if (type == "edge") {
         if (const auto* e = msg.find("edge"); e && e->is_string() && prefs_store_.set_edge(e->as_string())) {
@@ -682,10 +708,38 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         bool ok = false;
         if (v && v->is_string()) {
             std::lock_guard<std::mutex> lock(providers_mu_);
-            ok = providers_.save_deepseek_key(v->as_string());
+            ok = providers_.add_deepseek_account("", "auto", v->as_string());
         }
         post_json_to_ui(ok ? R"({"type":"saved","ok":true})" : R"({"type":"saved","ok":false})");
         if (ok) {
+            push_state_to_ui();
+            trigger_async_refresh(static_cast<int>(ipc::ProviderId::DeepSeek));
+        }
+    } else if (type == "addKey") {
+        const auto* l = msg.find("label");
+        const auto* ktype = msg.find("keyType");
+        const auto* s = msg.find("secret");
+        bool ok = false;
+        if (s && s->is_string()) {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            ok = providers_.add_deepseek_account(
+                (l && l->is_string()) ? l->as_string() : "",
+                (ktype && ktype->is_string()) ? ktype->as_string() : "auto",
+                s->as_string());
+        }
+        post_json_to_ui(ok ? R"({"type":"saved","ok":true})" : R"({"type":"saved","ok":false})");
+        if (ok) {
+            push_state_to_ui();
+            trigger_async_refresh(static_cast<int>(ipc::ProviderId::DeepSeek));
+        }
+    } else if (type == "removeKey") {
+        const auto* id = msg.find("id");
+        if (id && id->is_string()) {
+            {
+                std::lock_guard<std::mutex> lock(providers_mu_);
+                providers_.remove_deepseek_account(id->as_string());
+            }
+            push_state_to_ui();
             trigger_async_refresh(static_cast<int>(ipc::ProviderId::DeepSeek));
         }
     } else if (type == "forget") {
@@ -694,6 +748,25 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
             providers_.delete_deepseek_key();
         }
         push_state_to_ui();
+    } else if (type == "claudeOauth") {
+        const auto* tok = msg.find("token");
+        bool ok = false;
+        if (tok && tok->is_string()) {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            ok = providers_.save_claude_oauth_token(tok->as_string());
+        }
+        post_json_to_ui(ok ? R"({"type":"claudeOauthSaved","ok":true})" : R"({"type":"claudeOauthSaved","ok":false})");
+        if (ok) {
+            push_state_to_ui();
+            trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
+        }
+    } else if (type == "forgetClaudeOauth") {
+        {
+            std::lock_guard<std::mutex> lock(providers_mu_);
+            providers_.delete_claude_oauth_token();
+        }
+        push_state_to_ui();
+        trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
     } else if (type == "relay") {
         const auto* u = msg.find("url");
         const auto* k = msg.find("key");
@@ -704,6 +777,7 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         }
         post_json_to_ui(ok ? R"({"type":"relaySaved","ok":true})" : R"({"type":"relaySaved","ok":false})");
         if (ok) {
+            push_state_to_ui();
             trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
         }
     } else if (type == "forgetRelay") {
@@ -712,6 +786,7 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
             providers_.delete_claude_relay();
         }
         push_state_to_ui();
+        trigger_async_refresh(static_cast<int>(ipc::ProviderId::ClaudeCode));
     } else if (type == "optics") {
         const auto* en = msg.find("enable");
         const bool want = en && en->is_bool() && en->as_bool();

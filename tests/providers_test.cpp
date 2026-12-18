@@ -195,6 +195,100 @@ int main() {
     CHECK(!pm.has_deepseek_key());
     CHECK(pm.states()[3].metrics.empty());
 
+    // 8. Modern `agy usage --json` (command.data.groups[].buckets[] + ISO-8601 reset_time)
+    ipc::ProviderState agy_modern;
+    const std::string agy_modern_json = R"({
+      "status": "SUCCESS",
+      "command": {
+        "name": "usage",
+        "data": {
+          "groups": [
+            {
+              "name": "Gemini Models",
+              "buckets": [
+                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.6825, "reset_time": "2026-12-21T14:13:11Z"},
+                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.7014, "reset_time": "2026-12-18T20:04:22Z"}
+              ]
+            },
+            {
+              "name": "Claude and GPT models",
+              "buckets": [
+                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1}
+              ]
+            }
+          ]
+        }
+      }
+    })";
+    CHECK(ProviderManager::parse_antigravity_usage_json(agy_modern_json, now, agy_modern));
+    CHECK(agy_modern.metrics.size() == 3);
+    CHECK(agy_modern.metrics[0].group == "Gemini Models");
+    CHECK(std::fabs(agy_modern.metrics[0].value - 68.25) < 1e-3);
+    CHECK(agy_modern.metrics[0].reset > 1797600000);
+    CHECK(agy_modern.metrics[2].group == "Claude and GPT models");
+    CHECK(std::fabs(agy_modern.metrics[2].value - 100.0) < 1e-6);
+
+    // 9. Codex wham/usage JSON parser
+    ipc::ProviderState wham;
+    const std::string wham_json = R"({
+      "email": "user@example.com",
+      "plan_type": "plus",
+      "rate_limit": {
+        "primary_window": {"used_percent": 12, "limit_window_seconds": 18000, "reset_at": 1797620000},
+        "secondary_window": {"used_percent": 35, "limit_window_seconds": 604800, "reset_at": 1798200000}
+      }
+    })";
+    CHECK(ProviderManager::parse_codex_wham_usage_json(wham_json, now, wham));
+    CHECK(wham.account == "user@example.com · plus");
+    CHECK(wham.metrics.size() == 2);
+    CHECK(std::fabs(wham.metrics[0].value - 88.0) < 1e-6);
+    CHECK(std::fabs(wham.metrics[1].value - 65.0) < 1e-6);
+
+    // 10. Multi-key DeepSeek + Aliyun shown together, partial failure does not hide working keys
+    ProviderManager pm_multi;
+    pm_multi.set_http_get_for_testing([&](std::string_view url, std::string_view bearer) -> HttpResponse {
+        if (url.find("business.aliyuncs.com") != std::string_view::npos) {
+            if (url.find("Action=QueryCashCoupons") != std::string_view::npos) {
+                return {200, R"({"Code":"Success","Data":{"CashCoupon":[{"Balance":"299.00","Status":"Available"}]}})", ""};
+            }
+            return {200, R"({"Code":"Success","Data":{"AvailableAmount":"0.00","Currency":"CNY"}})", ""};
+        }
+        if (bearer == "sk-good-ds") {
+            return {200, ds_json, ""};
+        }
+        return {401, "", ""};
+    });
+    CHECK(pm_multi.add_deepseek_account("主号", "deepseek", "sk-good-ds"));
+    CHECK(pm_multi.add_deepseek_account("学生券", "aliyun", "LTAI5tGoodId:GoodSecret"));
+    CHECK(pm_multi.add_deepseek_account("坏密钥", "deepseek", "sk-bad-key"));
+    pm_multi.refresh_one(ipc::ProviderId::DeepSeek);
+    CHECK(!pm_multi.states()[3].failed);
+    CHECK(pm_multi.states()[3].metrics.size() == 3);  // 1 DeepSeek + 2 Aliyun metrics all shown together
+    CHECK(!pm_multi.states()[3].error.empty());       // Partial failure recorded as note
+
+    // 11. Claude official subscription + relay enabled simultaneously
+    ProviderManager pm_claude_both;
+    pm_claude_both.set_claude_sources(true, true);
+    pm_claude_both.set_http_get_for_testing([&](std::string_view url, std::string_view bearer) -> HttpResponse {
+        if (url.find("api.anthropic.com/api/oauth/usage") != std::string_view::npos) {
+            CHECK(bearer == "oauth-token-123");
+            return {200,
+                    R"({"five_hour":{"utilization":25.0,"resets_at":"2026-12-19T05:00:00Z"},"seven_day":{"utilization":40.0,"resets_at":"2026-12-25T00:00:00Z"}})",
+                    ""};
+        }
+        if (url.find("/v1/dashboard/billing/subscription") != std::string_view::npos) {
+            return {200, R"({"hard_limit_usd": 20.0})", ""};
+        }
+        return {200, R"({"total_usage": 500})", ""};
+    });
+    CHECK(pm_claude_both.save_claude_oauth_token("oauth-token-123"));
+    CHECK(pm_claude_both.save_claude_relay("https://relay.example.com", "sk-relay-both"));
+    pm_claude_both.refresh_one(ipc::ProviderId::ClaudeCode);
+    CHECK(!pm_claude_both.states()[1].failed);
+    CHECK(pm_claude_both.states()[1].metrics.size() == 4);  // 2 subscription windows + 2 relay balance metrics
+    CHECK(std::fabs(pm_claude_both.states()[1].metrics[0].value - 75.0) < 1e-6);
+    CHECK(std::fabs(pm_claude_both.states()[1].metrics[2].value - 15.0) < 1e-6);
+
     std::filesystem::remove(codex_file, ec);
     std::filesystem::remove_all(codex_dir, ec);
 

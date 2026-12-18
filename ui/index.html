@@ -812,7 +812,7 @@ const $ = (id) => document.getElementById(id),
   sheet = $('sheet'),
   dragOrb = $('drag-orb');
 const names = ['Codex', 'Claude Code', 'Antigravity', 'DeepSeek'];
-const kinds = ['ChatGPT 订阅', '猫肥 AI 中转', 'Google · 模型额度', '官方 API'];
+const kinds = ['ChatGPT 订阅', '订阅 / 中转 / 本机统计', 'Google · 模型额度', 'DeepSeek / 阿里云'];
 const send = (type, data = {}) => window.chrome?.webview?.postMessage({ type, ...data });
 const esc = (v) =>
   String(v ?? '').replace(
@@ -867,8 +867,12 @@ let data = names.map(() => ({ metrics: [], daily: [], busy: true })),
   approvalPopups = true,
   autostart = false,
   key = false,
+  dsAccounts = [],
   relayOn = false,
   relayUrl = '',
+  claudeSub = true,
+  claudeRelayEnabled = true,
+  claudeOauth = false,
   usageOn = false;
 let mode = '',
   sel = 0,
@@ -1233,19 +1237,19 @@ function detail() {
   } else {
     const info = [
       '打开 Codex，使用 ChatGPT 账户登录后刷新额度。',
-      '可连接 Claude 中转站查询余额，或开启本机 Token 统计。',
+      '支持自由组合：Claude 官方订阅、中转站余额或本机 Token 统计。',
       '通过 Google 官方工具 agy 获取模型组额度。桌面版可照常使用。',
-      '支持 DeepSeek 官方密钥，或阿里云只读 AccessKey（LTAIxxx:Secret）查 300 元学生券。',
+      '支持同时添加多个 DeepSeek 官方密钥或阿里云只读 AccessKey（LTAIxxx:Secret），全部同屏显示。',
     ];
-    const actions = ['重新查询', relayOn ? '管理中转' : '连接中转站', '重新查询', key ? '管理密钥' : '连接密钥'];
+    const actions = ['重新查询', '配置连接方式', '重新查询', key ? '管理密钥' : '添加密钥'];
     content +=
       '<div class="empty"><h2>' +
       (d.busy
         ? '正在同步…'
-        : sel === 1 && !relayOn
-          ? '连接中转站'
+        : sel === 1 && !claudeSub && !relayOn
+          ? '选择 Claude 连接方式'
           : sel === 3 && !key
-            ? '连接账户'
+            ? '添加 DeepSeek / 阿里云密钥'
             : '暂时无法获取额度') +
       '</h2><p>' +
       esc(d.busy ? '正在读取可用的额度数据。' : d.status || info[sel]) +
@@ -1255,7 +1259,8 @@ function detail() {
           ['refresh', 'relay', 'refresh', 'key'][sel] +
           '">' +
           actions[sel] +
-          '</button>'
+          '</button>' +
+          (sel === 1 ? ' <button data-act="refresh">重新查询</button>' : '')
         : '') +
       '</div>';
     if (d.daily.length) content += chart(null, d);
@@ -1268,12 +1273,12 @@ function detail() {
     (d.busy ? '同步中…' : d.updated ? '更新于 ' + clock(d.updated) : '尚未同步') +
     '</span>' +
     (sel === 1 && (m || d.busy)
-      ? '<button data-act="relay">' + (relayOn ? '管理中转' : '连接中转') + '</button>' : '') +
+      ? '<button data-act="relay">连接方式</button>' : '') +
     (sel === 3 && (m || d.busy)
-      ? '<button data-act="key">' + (key ? '管理密钥' : '连接密钥') + '</button>' : '') +
+      ? '<button data-act="key">' + (dsAccounts.length ? '管理密钥 (' + dsAccounts.length + ')' : '添加密钥') + '</button>' : '') +
     (m || sel === 0 || sel === 3
       ? '<button data-act="external">' +
-        ['用量页', '中转控制台', '官方说明', '官方平台'][sel] +
+        ['用量页', claudeRelayEnabled && relayOn ? '中转控制台' : '订阅用量', '官方说明', '官方平台'][sel] +
         glyph('external', 14) +
         '</button>'
       : sel === 1
@@ -1347,8 +1352,8 @@ function settings() {
           '</button></div>',
       )
       .join('') +
-    pair('DeepSeek / 阿里云代金券', 'key', key ? '管理密钥' : '连接') +
-    pair('Claude 中转站余额', 'relay', relayOn ? '管理中转' : '连接') +
+    pair('DeepSeek / 阿里云多密钥', 'key', dsAccounts.length ? '管理 (' + dsAccounts.length + ')' : '添加') +
+    pair('Claude 订阅 / 中转配置', 'relay', '配置') +
     pair('Codex 和 Claude Code 审批', 'guide', '接入说明') +
     pair('Claude 本机 Token 统计', 'usage', usageOn ? '已开启' : '已关闭') +
     pair('仅接收本机用量指标', 'usageGuide', '配置说明') +
@@ -1363,21 +1368,70 @@ function focusSecret() {
     input.focus({ preventScroll: true });
 }
 function keyPanel() {
+  const listHtml = dsAccounts.length
+    ? '<div class="rule"></div><h2>已连接密钥（全部同时显示）</h2>' +
+      dsAccounts
+        .map(
+          (a) =>
+            '<div class="pair"><div class="grow ellipsis"><strong>' +
+            esc(a.label || '未命名') +
+            '</strong> <small>' +
+            (a.type === 'aliyun' ? '阿里云' : 'DeepSeek') +
+            ' · ' +
+            esc(a.mask || '****') +
+            '</small></div><button type="button" class="deny" data-act="removeKey" data-id="' +
+            esc(a.id) +
+            '">删除</button></div>',
+        )
+        .join('')
+    : '';
   return (
-    subhead('DeepSeek / 阿里云') +
-    '<p class="note">支持 DeepSeek 官方密钥（sk-...），或阿里云费用中心只读 AccessKey（格式：LTAIxxx:AccessKeySecret，查 300 元学生代金券与余额）。仅存于 Windows 凭据管理器。</p><form id="keyform"><input id="secret" aria-label="API 密钥" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="300" placeholder="sk-... 或 LTAIxxx:Secret" required><div class="bottom">' +
-    (key ? '<button type="button" data-act="forget" class="deny">删除密钥</button>' : '') +
-    '<span class="grow"></span><button type="submit" class="action">保存并查询</button></div></form><p id="msg" class="note error"></p>'
+    subhead('DeepSeek / 阿里云多密钥') +
+    '<p class="note">可添加多个密钥并同时展示所有余额与代金券：支持 DeepSeek 官方密钥（sk-...）及阿里云只读 RAM AccessKey（LTAIxxx:AccessKeySecret）。凭据仅存于 Windows 凭据管理器。</p>' +
+    listHtml +
+    '<div class="rule"></div><h2>添加新密钥</h2><form id="keyform">' +
+    '<div class="keyline" style="margin:8px 0"><input id="keylabel" aria-label="备注名" autocomplete="off" type="text" maxlength="40" placeholder="备注名（可选，如 主号 / 学生券）" style="flex:1">' +
+    '<select id="keytype" aria-label="密钥类型"><option value="auto">自动识别</option><option value="deepseek">DeepSeek 官方</option><option value="aliyun">阿里云学生券</option></select></div>' +
+    '<input id="secret" aria-label="API 密钥" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="300" placeholder="sk-... 或 LTAIxxx:AccessKeySecret" required>' +
+    '<div class="bottom">' +
+    (dsAccounts.length ? '<button type="button" data-act="forget" class="deny">清空全部</button>' : '') +
+    '<span class="grow"></span><button type="submit" class="action">添加并查询</button></div></form><p id="msg" class="note error"></p>'
   );
 }
 function relayPanel() {
   return (
-    subhead('Claude 中转余额') +
-    '<p class="note">支持 New-API / One-API 等中转站（调用 /v1/dashboard/billing/subscription 与 usage）。凭据仅存于 Windows 凭据管理器。</p><form id="relayform"><input id="relayurl" aria-label="中转站地址" autocomplete="off" autocapitalize="none" spellcheck="false" type="text" maxlength="300" placeholder="https://你的中转站域名" value="' +
+    subhead('Claude 连接方式') +
+    '<p class="note">官方订阅、中转站余额与本机 Token 统计可自由组合开启，互不排斥。</p>' +
+    '<div class="rule"></div><h2>1. 官方订阅额度</h2>' +
+    '<div class="pair"><span>启用官方订阅查询</span><button type="button" data-act="toggle-claude-sub" aria-pressed="' +
+    claudeSub +
+    '">' +
+    (claudeSub ? '已开启' : '已关闭') +
+    '</button></div>' +
+    '<p class="note">默认自动读取 ~/.claude/.credentials.json 登录态；也可在下方选填 OAuth Token' +
+    (claudeOauth ? '（已保存手动 Token）' : '') +
+    '。</p>' +
+    '<form id="oauthform"><input id="claudetoken" aria-label="Claude OAuth Token" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="500" placeholder="可选：手动填入 Claude OAuth accessToken">' +
+    '<div class="line" style="margin-top:8px">' +
+    (claudeOauth ? '<button type="button" data-act="forgetClaudeOauth" class="deny">清除手动 Token</button>' : '') +
+    '<span class="grow"></span><button type="submit">保存 Token</button></div></form>' +
+    '<div class="rule"></div><h2>2. 中转站余额</h2>' +
+    '<div class="pair"><span>启用中转站查询</span><button type="button" data-act="toggle-claude-relay" aria-pressed="' +
+    claudeRelayEnabled +
+    '">' +
+    (claudeRelayEnabled ? '已开启' : '已关闭') +
+    '</button></div>' +
+    '<form id="relayform" style="margin-top:8px"><input id="relayurl" aria-label="中转站地址" autocomplete="off" autocapitalize="none" spellcheck="false" type="text" maxlength="300" placeholder="https://你的中转站域名" value="' +
     esc(relayUrl) +
     '" required><input id="relaykey" aria-label="中转 API Key" autocomplete="off" autocapitalize="none" spellcheck="false" type="password" maxlength="300" placeholder="sk-..." style="margin-top:8px" required><div class="bottom">' +
     (relayOn ? '<button type="button" data-act="forgetRelay" class="deny">删除中转</button>' : '') +
-    '<span class="grow"></span><button type="submit" class="action">保存并查询</button></div></form><p id="msg" class="note error"></p>'
+    '<span class="grow"></span><button type="submit" class="action">保存中转并查询</button></div></form>' +
+    '<div class="rule"></div><h2>3. 本机 Token 统计</h2>' +
+    '<div class="pair"><span>本机 OTLP 接收器</span><button type="button" data-act="usage" aria-pressed="' +
+    usageOn +
+    '">' +
+    (usageOn ? '已开启' : '已关闭') +
+    '</button></div><p id="msg" class="note error"></p>'
   );
 }
 let pendingApproval = null;
@@ -1521,7 +1575,19 @@ function choose(i) {
   openPanel(pending ? 'approve' : mode === 'detail' && i === sel ? '' : 'detail', i);
 }
 function persist() {
-  send('prefs', { wide, used, topmost, alerts, approvalPopups, autostart, hidden, order, groups });
+  send('prefs', {
+    wide,
+    used,
+    topmost,
+    alerts,
+    approvalPopups,
+    autostart,
+    claudeSub,
+    claudeRelayEnabled,
+    hidden,
+    order,
+    groups,
+  });
 }
 rail.onpointerover = (e) => {
   const b = e.target.closest('.item');
@@ -1608,6 +1674,15 @@ sheet.onchange = (e) => {
 };
 sheet.onsubmit = (e) => {
   e.preventDefault();
+  if (e.target.id === 'oauthform') {
+    const t = $('claudetoken');
+    if (!t || keyPending || !t.value.trim()) return;
+    keyPending = true;
+    t.readOnly = true;
+    if ($('msg')) $('msg').textContent = '正在保存 OAuth Token…';
+    send('claudeOauth', { token: t.value.trim() });
+    return;
+  }
   if (mode === 'relay') {
     const u = $('relayurl'), k = $('relaykey'), form = $('relayform');
     if (!u || !k || !form || keyPending || !u.value.trim() || !k.value.trim()) return;
@@ -1621,11 +1696,13 @@ sheet.onsubmit = (e) => {
   }
   const s = $('secret'), form = $('keyform');
   if (mode !== 'key' || !s || !form || keyPending || !s.value.trim()) return;
+  const lbl = $('keylabel')?.value?.trim() || '';
+  const ktype = $('keytype')?.value || 'auto';
   keyPending = true;
   s.readOnly = true;
   form.querySelector('[type="submit"]').disabled = true;
   $('msg').textContent = '正在保存…';
-  send('key', { value: s.value.trim() });
+  send('addKey', { label: lbl, keyType: ktype, secret: s.value.trim() });
 };
 sheet.onclick = (e) => {
   const target = e.target.closest('[data-act]');
@@ -1661,6 +1738,43 @@ sheet.onclick = (e) => {
     daily = !daily;
     render();
     sheet.classList.add('show');
+    return;
+  }
+  if (a === 'removeKey') {
+    const id = target.dataset.id;
+    if (id) {
+      dsAccounts = dsAccounts.filter((x) => x.id !== id);
+      send('removeKey', { id });
+      render(true);
+    }
+    return;
+  }
+  if (a === 'forget' || a === 'forgetRelay' || a === 'forgetClaudeOauth') {
+    send(a, { i: sel });
+    if (a === 'forget') {
+      dsAccounts = [];
+      key = false;
+      render(true);
+    } else if (a === 'forgetRelay') {
+      relayOn = false;
+      relayUrl = '';
+      render(true);
+    } else if (a === 'forgetClaudeOauth') {
+      claudeOauth = false;
+      render(true);
+    }
+    return;
+  }
+  if (a === 'toggle-claude-sub') {
+    claudeSub = !claudeSub;
+    persist();
+    render(true);
+    return;
+  }
+  if (a === 'toggle-claude-relay') {
+    claudeRelayEnabled = !claudeRelayEnabled;
+    persist();
+    render(true);
     return;
   }
   if (a === 'wide') wide = !wide;
@@ -1724,16 +1838,26 @@ function receive(m) {
       ({ wide, used, topmost, alerts, order, hidden, groups } = m);
       approvalPopups = m.approvalPopups !== false;
       autostart = !!m.autostart;
+      if (m.claudeSub != null) claudeSub = !!m.claudeSub;
+      if (m.claudeRelayEnabled != null) claudeRelayEnabled = !!m.claudeRelayEnabled;
       break;
     case 'usage':
       if (!usageOn && !m.on) $('live').textContent = '无法启动统计，请检查端口';
       usageOn = m.on;
+      if (mode === 'relay') {
+        render(true);
+        return;
+      }
       break;
     case 'state':
       data = m.data;
       key = m.key;
+      if (Array.isArray(m.dsAccounts)) dsAccounts = m.dsAccounts;
       relayOn = !!m.relay;
       relayUrl = m.relayUrl || '';
+      if (m.claudeSub != null) claudeSub = !!m.claudeSub;
+      if (m.claudeRelayEnabled != null) claudeRelayEnabled = !!m.claudeRelayEnabled;
+      if (m.claudeOauth != null) claudeOauth = !!m.claudeOauth;
       usageOn = !!m.usage;
       if (mode === 'key' || mode === 'relay' || mode === 'approve' || mode === 'settings') {
         if (!down) drawRail();
@@ -1766,6 +1890,19 @@ function receive(m) {
       break;
     case 'keyInputFocused':
       return focusSecret();
+    case 'claudeOauthSaved': {
+      keyPending = false;
+      if (mode !== 'relay') return;
+      const t = $('claudetoken');
+      if (!m.ok) {
+        if (t) t.readOnly = false;
+        if ($('msg')) $('msg').textContent = '无法保存 OAuth Token，请检查后重试';
+        return;
+      }
+      claudeOauth = true;
+      if (t) t.value = '';
+      return openPanel('detail', 1);
+    }
     case 'relaySaved': {
       keyPending = false;
       if (mode !== 'relay') return;

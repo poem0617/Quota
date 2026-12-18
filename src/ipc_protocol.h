@@ -61,6 +61,7 @@ struct DailyUsage {
 struct ProviderState {
     std::vector<Metric> metrics;
     std::vector<DailyUsage> daily;
+    std::string account;
     std::int64_t updated{0};
     bool busy{false};
     bool failed{false};
@@ -74,6 +75,8 @@ struct UserPrefs {
     bool alerts{true};
     bool approval_popups{true};
     bool autostart{false};
+    bool claude_sub_enabled{true};
+    bool claude_relay_enabled{true};
     std::vector<int> order{0, 1, 2, 3};
     std::vector<int> hidden{};
     std::vector<std::string> groups{"", "", "", ""};
