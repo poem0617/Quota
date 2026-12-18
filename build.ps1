@@ -1,13 +1,13 @@
 #!/usr/bin/env pwsh
 #Requires -Version 7.0
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-
 param(
     [ValidateSet('Release', 'Debug')]
     [string]$Config = 'Release',
     [switch]$SkipDownload
 )
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
 $Root = $PSScriptRoot
 $BuildDir = Join-Path $Root 'build'
@@ -23,13 +23,14 @@ New-Item -ItemType Directory -Force -Path $DepsDir | Out-Null
 
 if (-not $SkipDownload) {
     if (-not (Test-Path (Join-Path $WebView2Dir 'build/native/include/WebView2.h'))) {
-        $nupkg = Join-Path $DepsDir "Microsoft.Web.WebView2.$WebView2Version.nupkg"
+        # Save as .zip so Expand-Archive extracts cleanly on PowerShell 7
+        $zipPath = Join-Path $DepsDir "Microsoft.Web.WebView2.$WebView2Version.zip"
         $url = "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$WebView2Version"
         Write-Host "Downloading Microsoft.Web.WebView2 $WebView2Version..."
-        Invoke-WebRequest -Uri $url -OutFile $nupkg
-        $hash = (Get-FileHash -Algorithm SHA256 $nupkg).Hash
+        Invoke-WebRequest -Uri $url -OutFile $zipPath
+        $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash
         Write-Host "WebView2 NuGet SHA256: $hash"
-        Expand-Archive -Path $nupkg -DestinationPath $WebView2Dir -Force
+        Expand-Archive -Path $zipPath -DestinationPath $WebView2Dir -Force
     }
 
     if (-not (Test-Path (Join-Path $JsonDir 'include/nlohmann/json.hpp'))) {

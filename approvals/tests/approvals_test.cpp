@@ -63,6 +63,11 @@ int main() {
     assert(!queue.resolve("req-1", false, &decision));
     assert(queue.size() == 1);
 
+    // 8. Hook decision JSON formatting
+    assert(format_hook_decision_json(Source::Codex, true).find("\"allow\"") != std::string::npos);
+    assert(format_hook_decision_json(Source::Claude, false).find("\"deny\"") != std::string::npos);
+    assert(format_hook_decision_json(Source::Claude, true).find("PermissionRequest") != std::string::npos);
+
     std::cout << "approvals_test: all assertions passed\n";
     return 0;
 }

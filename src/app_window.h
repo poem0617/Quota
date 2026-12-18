@@ -1,7 +1,12 @@
 #pragma once
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <wrl.h>
+#include <WebView2.h>
 #else
 using HINSTANCE = void*;
 using HWND = void*;
@@ -11,6 +16,9 @@ using HWND = void*;
 #include "ipc_protocol.h"
 #include "otlp_receiver.h"
 #include "providers.h"
+
+#include <string>
+#include <string_view>
 
 namespace quota {
 
@@ -23,6 +31,25 @@ public:
     int run_message_loop();
 
 private:
+#ifdef _WIN32
+    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
+
+    bool init_tray_icon();
+    void remove_tray_icon();
+    void show_tray_menu();
+    bool init_webview2();
+    void post_json_to_ui(std::string_view utf8_json);
+    void handle_web_message(std::string_view utf8_json);
+    void push_state_to_ui();
+    std::wstring load_embedded_ui_html() const;
+    std::wstring data_dir_wide() const;
+
+    Microsoft::WRL::ComPtr<ICoreWebView2Controller> webview_controller_;
+    Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
+    bool tray_added_{false};
+#endif
+
     HINSTANCE instance_{nullptr};
     HWND hwnd_{nullptr};
     ipc::UserPrefs prefs_{};

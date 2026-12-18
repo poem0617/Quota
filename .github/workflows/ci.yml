@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & build portable C++ libraries and tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQUOTA_BUILD_GUI=OFF -DQUOTA_BUILD_TESTS=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Build & test standalone approvals module
+        run: |
+          cmake -S approvals -B approvals/out -DCMAKE_BUILD_TYPE=Release
+          cmake --build approvals/out
+          ctest --test-dir approvals/out --output-on-failure
+
+      - name: Verify UI scripts
+        run: |
+          node ui/motion.cjs > /dev/null
+          node --check tests/ui.cjs
+
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Quota.exe via build.ps1
+        shell: pwsh
+        run: ./build.ps1 -Config Release
+
+      - name: Run Windows CTest suites
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure
+          cmake -S approvals -B approvals/out -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build approvals/out
+          ctest --test-dir approvals/out --output-on-failure
+
+      - name: Upload Quota-Windows-x64 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quota-Windows-x64
+          path: |
+            build/bin/Quota.exe
+            README.md
+            Guide.md
+            Usage.md
+            *-LICENSE.txt

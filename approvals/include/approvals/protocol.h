@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +15,7 @@ inline constexpr std::size_t kMaxCommandBytes = 16 * 1024;
 inline constexpr std::size_t kMaxQueueSize = 32;
 inline constexpr std::uint32_t kDefaultTimeoutMs = 45'000;
 inline constexpr std::uint32_t kTestTimeoutMs = 3'500;
+inline constexpr std::string_view kDefaultPipeName = R"(\\.\pipe\QuotaMonitor-Approvals)";
 
 enum class Source {
     Codex,
@@ -44,6 +46,9 @@ bool validate_request(const ApprovalRequest& req, std::string* reason = nullptr)
 std::optional<Source> parse_source(std::string_view tag);
 std::string_view source_to_string(Source source);
 
+// Builds the JSON hook response written to stdout for Codex/Claude Code PermissionRequest hooks.
+std::string format_hook_decision_json(Source source, bool allow);
+
 // In-memory approval queue (never persisted to disk per Guide.md).
 class ApprovalQueue {
 public:
@@ -62,6 +67,8 @@ private:
 
 // Runs the hook subprocess entrypoint ("Quota.exe --hook codex|claude").
 // Returns process exit code (0 when handled or safely delegated back to client).
-int run_hook_cli(Source source, std::string_view pipe_name = {}, std::uint32_t timeout_ms = kDefaultTimeoutMs);
+int run_hook_cli(Source source,
+                 std::string_view pipe_name = kDefaultPipeName,
+                 std::uint32_t timeout_ms = kDefaultTimeoutMs);
 
 }  // namespace quota::approvals
