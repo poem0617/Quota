@@ -1,0 +1,10 @@
+#include <winresrc.h>
+
+// Application icon (matches RT_GROUP_ICON ID 100 in Quota.exe)
+100 ICON "quota.ico"
+
+// Embedded single-file WebView2 UI (matches RT_RCDATA ID 101 in Quota.exe)
+101 RCDATA "../ui/index.html"
+
+// Application manifest (matches RT_MANIFEST ID 1 in Quota.exe)
+1 RT_MANIFEST "Quota.manifest"
