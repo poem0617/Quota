@@ -9,8 +9,12 @@
 #include <wtsapi32.h>
 #endif
 
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace quota {
 
@@ -20,13 +24,17 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"QuotaMonitorHostWindow";
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMsgTrayCallback = WM_APP + 1;
+constexpr UINT kMsgApprovalQueue = WM_APP + 2;
+constexpr UINT kMsgGlassFrame = WM_APP + 3;
+constexpr UINT kMsgGlassError = WM_APP + 4;
 constexpr UINT_PTR kRefreshTimerId = 1;
 constexpr UINT kRefreshIntervalMs = 5 * 60 * 1000;
 
 constexpr UINT kCmdShowHide = 1001;
 constexpr UINT kCmdRefreshAll = 1002;
-constexpr UINT kCmdSettings = 1003;
-constexpr UINT kCmdExit = 1004;
+constexpr UINT kCmdApprovals = 1003;
+constexpr UINT kCmdSettings = 1004;
+constexpr UINT kCmdExit = 1005;
 
 std::wstring utf8_to_wide(std::string_view s) {
     if (s.empty()) return {};
@@ -54,6 +62,7 @@ AppWindow::AppWindow(HINSTANCE instance) : instance_(instance) {}
 
 AppWindow::~AppWindow() {
     glass_.stop();
+    approvals_.stop();
     otlp_.stop();
 #ifdef _WIN32
     if (hwnd_) {
@@ -66,6 +75,7 @@ AppWindow::~AppWindow() {
         webview_controller_.Reset();
     }
     webview_.Reset();
+    webview_env_.Reset();
     CoUninitialize();
 #endif
 }
@@ -115,6 +125,28 @@ bool AppWindow::initialize() {
     WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
     init_tray_icon();
     SetTimer(hwnd_, kRefreshTimerId, kRefreshIntervalMs, nullptr);
+
+    approvals_.set_on_queue_changed([this](const std::vector<approvals::ApprovalRequest>& q, bool popup) {
+        std::string msg = approvals::serialize_queue_message_json(q, popup, false);
+        {
+            std::lock_guard<std::mutex> lock(pending_mu_);
+            pending_queue_json_ = std::move(msg);
+        }
+        if (hwnd_) PostMessageW(hwnd_, kMsgApprovalQueue, 0, 0);
+    });
+    approvals_.start();
+
+    glass_.set_callbacks(
+        [this](GlassFrame&& frame) {
+            {
+                std::lock_guard<std::mutex> lock(pending_mu_);
+                pending_glass_frame_ = std::move(frame);
+            }
+            if (hwnd_) PostMessageW(hwnd_, kMsgGlassFrame, 0, 0);
+        },
+        [this](std::uint64_t) {
+            if (hwnd_) PostMessageW(hwnd_, kMsgGlassError, 0, 0);
+        });
 
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd_);
@@ -190,6 +222,7 @@ void AppWindow::show_tray_menu() {
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, kCmdShowHide, IsWindowVisible(hwnd_) ? L"隐藏悬浮条" : L"显示悬浮条");
     AppendMenuW(menu, MF_STRING, kCmdRefreshAll, L"刷新全部");
+    AppendMenuW(menu, MF_STRING, kCmdApprovals, L"处理待审批");
     AppendMenuW(menu, MF_STRING, kCmdSettings, L"设置");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
@@ -210,6 +243,7 @@ bool AppWindow::init_webview2() {
         Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
                 if (FAILED(result) || !env) return result;
+                webview_env_ = env;
                 return env->CreateCoreWebView2Controller(
                     hwnd_,
                     Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -217,6 +251,13 @@ bool AppWindow::init_webview2() {
                             if (FAILED(ctrl_hr) || !controller) return ctrl_hr;
                             webview_controller_ = controller;
                             webview_controller_->get_CoreWebView2(&webview_);
+
+                            // Transparent WebView2 background for floating capsule + click-through regions.
+                            Microsoft::WRL::ComPtr<ICoreWebView2Controller2> ctrl2;
+                            if (SUCCEEDED(webview_controller_.As(&ctrl2)) && ctrl2) {
+                                COREWEBVIEW2_COLOR transparent{0, 0, 0, 0};
+                                ctrl2->put_DefaultBackgroundColor(transparent);
+                            }
 
                             RECT bounds{};
                             GetClientRect(hwnd_, &bounds);
@@ -266,6 +307,128 @@ void AppWindow::apply_topmost() {
     SetWindowPos(hwnd_, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+void AppWindow::apply_region_message(std::string_view utf8_json) {
+    if (!hwnd_) return;
+    json::Value msg;
+    if (!json::parse(utf8_json, msg) || !msg.is_object()) return;
+
+    std::vector<CaptureRect> glass_rects;
+    HRGN combined = nullptr;
+
+    auto add_rect = [&](const json::Value& arr, bool include_in_glass) {
+        if (!arr.is_array() || arr.as_array().size() < 4) return;
+        std::int64_t x = 0, y = 0, w = 0, h = 0;
+        if (!json::as_int64(&arr.as_array()[0], x) || !json::as_int64(&arr.as_array()[1], y) ||
+            !json::as_int64(&arr.as_array()[2], w) || !json::as_int64(&arr.as_array()[3], h)) {
+            return;
+        }
+        if (w <= 0 || h <= 0) return;
+        if (include_in_glass) {
+            glass_rects.push_back(CaptureRect{static_cast<int>(x), static_cast<int>(y),
+                                              static_cast<int>(w), static_cast<int>(h)});
+        }
+        HRGN r = CreateRectRgn(static_cast<int>(x), static_cast<int>(y),
+                               static_cast<int>(x + w), static_cast<int>(y + h));
+        if (!combined) {
+            combined = r;
+        } else {
+            CombineRgn(combined, combined, r, RGN_OR);
+            DeleteObject(r);
+        }
+    };
+
+    if (const auto* rects = msg.find("rects"); rects && rects->is_array()) {
+        for (const auto& item : rects->as_array()) {
+            add_rect(item, true);
+        }
+    }
+    if (const auto* clip = msg.find("clip")) {
+        add_rect(*clip, false);
+    }
+
+    glass_.set_rects(std::move(glass_rects));
+    if (combined) {
+        // SetWindowRgn takes ownership of `combined` on success.
+        if (!SetWindowRgn(hwnd_, combined, TRUE)) {
+            DeleteObject(combined);
+        }
+    }
+}
+
+void AppWindow::snap_to_nearest_edge() {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    const int sw = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+    const int sh = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+
+    const int d_left = pt.x;
+    const int d_right = sw - pt.x;
+    const int d_top = pt.y;
+    const int d_bottom = sh - pt.y;
+    const int best = std::min({d_left, d_right, d_top, d_bottom});
+
+    if (best == d_left) {
+        prefs_store_.set_edge("left");
+        prefs_store_.set_anchor(static_cast<double>(pt.y) / static_cast<double>(sh));
+    } else if (best == d_right) {
+        prefs_store_.set_edge("right");
+        prefs_store_.set_anchor(static_cast<double>(pt.y) / static_cast<double>(sh));
+    } else if (best == d_top) {
+        prefs_store_.set_edge("top");
+        prefs_store_.set_anchor(static_cast<double>(pt.x) / static_cast<double>(sw));
+    } else {
+        prefs_store_.set_edge("bottom");
+        prefs_store_.set_anchor(static_cast<double>(pt.x) / static_cast<double>(sw));
+    }
+    prefs_store_.save();
+    post_json_to_ui(prefs_store_.serialize_place_message());
+    post_json_to_ui(R"({"type":"drop"})");
+}
+
+void AppWindow::deliver_pending_glass_frame() {
+    std::optional<GlassFrame> frame;
+    {
+        std::lock_guard<std::mutex> lock(pending_mu_);
+        frame = std::move(pending_glass_frame_);
+        pending_glass_frame_.reset();
+    }
+    if (!frame || frame->rgba_pixels.empty() || !webview_env_ || !webview_) return;
+
+    Microsoft::WRL::ComPtr<ICoreWebView2Environment12> env12;
+    Microsoft::WRL::ComPtr<ICoreWebView2_17> wv17;
+    if (FAILED(webview_env_.As(&env12)) || !env12 || FAILED(webview_.As(&wv17)) || !wv17) {
+        glass_.mark_consumed(frame->epoch);
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ICoreWebView2SharedBuffer> shared;
+    if (FAILED(env12->CreateSharedBuffer(frame->rgba_pixels.size(), &shared)) || !shared) {
+        glass_.mark_consumed(frame->epoch);
+        return;
+    }
+
+    BYTE* dst = nullptr;
+    if (SUCCEEDED(shared->get_Buffer(&dst)) && dst) {
+        std::memcpy(dst, frame->rgba_pixels.data(), frame->rgba_pixels.size());
+        std::ostringstream meta;
+        meta << "{\"epoch\":" << frame->epoch << ",\"dims\":[";
+        for (std::size_t i = 0; i < frame->dims.size(); ++i) {
+            if (i > 0) meta << ",";
+            meta << "[" << frame->dims[i].first << "," << frame->dims[i].second << "]";
+        }
+        meta << "]}";
+        const std::wstring wmeta = utf8_to_wide(meta.str());
+        if (FAILED(wv17->PostSharedBufferToScript(shared.Get(),
+                                                  COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+                                                  wmeta.c_str()))) {
+            glass_.mark_consumed(frame->epoch);
+        }
+    } else {
+        glass_.mark_consumed(frame->epoch);
+    }
+    shared->Close();
+}
+
 void AppWindow::handle_web_message(std::string_view utf8_json) {
     json::Value msg;
     if (!json::parse(utf8_json, msg) || !msg.is_object()) return;
@@ -279,6 +442,17 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         post_json_to_ui(prefs_store_.serialize_place_message());
         providers_.refresh_all();
         push_state_to_ui();
+        const auto q = approvals_.snapshot();
+        if (!q.empty()) {
+            post_json_to_ui(approvals::serialize_queue_message_json(q, true, true));
+        }
+    } else if (type == "region") {
+        apply_region_message(utf8_json);
+    } else if (type == "drag") {
+        // Release region clipping during drag so the floating capsule can move freely across the screen.
+        SetWindowRgn(hwnd_, nullptr, TRUE);
+    } else if (type == "drop") {
+        snap_to_nearest_edge();
     } else if (type == "prefs") {
         if (prefs_store_.apply_prefs_message(utf8_json)) {
             prefs_store_.save();
@@ -288,6 +462,19 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         if (const auto* e = msg.find("edge"); e && e->is_string() && prefs_store_.set_edge(e->as_string())) {
             prefs_store_.save();
             post_json_to_ui(prefs_store_.serialize_place_message());
+        }
+    } else if (type == "decision") {
+        const auto* id = msg.find("id");
+        const auto* allow = msg.find("allow");
+        if (id && id->is_string() && allow && allow->is_bool()) {
+            const bool ok = approvals_.resolve(id->as_string(), allow->as_bool());
+            post_json_to_ui("{\"type\":\"decision\",\"id\":" + json::escape_string(id->as_string()) +
+                            ",\"ok\":" + (ok ? "true}" : "false}"));
+        }
+    } else if (type == "consumed") {
+        std::int64_t ep = 0;
+        if (json::as_int64(msg.find("epoch"), ep) && ep > 0) {
+            glass_.mark_consumed(static_cast<std::uint64_t>(ep));
         }
     } else if (type == "usage") {
         if (otlp_.is_running()) {
@@ -377,6 +564,21 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 post_json_to_ui(R"({"type":"optics","on":false,"epoch":0})");
             }
             return 0;
+        case kMsgApprovalQueue: {
+            std::string qjson;
+            {
+                std::lock_guard<std::mutex> lock(pending_mu_);
+                qjson = std::move(pending_queue_json_);
+            }
+            if (!qjson.empty()) post_json_to_ui(qjson);
+            return 0;
+        }
+        case kMsgGlassFrame:
+            deliver_pending_glass_frame();
+            return 0;
+        case kMsgGlassError:
+            post_json_to_ui(R"({"type":"glassError","on":false,"epoch":0,"error":true})");
+            return 0;
         case kMsgTrayCallback:
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                 show_tray_menu();
@@ -392,6 +594,10 @@ LRESULT AppWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 case kCmdRefreshAll:
                     providers_.refresh_all();
                     push_state_to_ui();
+                    return 0;
+                case kCmdApprovals:
+                    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+                    post_json_to_ui(R"({"type":"approvalCenter"})");
                     return 0;
                 case kCmdSettings:
                     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);

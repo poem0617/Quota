@@ -1,4 +1,5 @@
 #include "approvals/protocol.h"
+#include "approvals/server.h"
 
 #include <cassert>
 #include <iostream>
@@ -67,6 +68,20 @@ int main() {
     assert(format_hook_decision_json(Source::Codex, true).find("\"allow\"") != std::string::npos);
     assert(format_hook_decision_json(Source::Claude, false).find("\"deny\"") != std::string::npos);
     assert(format_hook_decision_json(Source::Claude, true).find("PermissionRequest") != std::string::npos);
+
+    // 9. Hook payload parsing & UI queue JSON serialization
+    const std::string hook_json = R"({"tool_name":"Bash","cwd":"C:/Projects/Quota","tool_input":{"command":"git diff"}})";
+    auto parsed = parse_hook_payload(Source::Codex, "req-99", hook_json, 1700000100);
+    assert(parsed.has_value());
+    assert(parsed->tool_name == "Bash");
+    assert(parsed->command == "git diff");
+    assert(parsed->cwd == "C:/Projects/Quota");
+
+    const std::string queue_msg = serialize_queue_message_json({*parsed}, true, false);
+    assert(queue_msg.find("\"type\":\"queue\"") != std::string::npos);
+    assert(queue_msg.find("\"provider\":\"codex\"") != std::string::npos);
+    assert(queue_msg.find("\"reason\":\"Bash\"") != std::string::npos);
+    assert(queue_msg.find("\"command\":\"git diff\"") != std::string::npos);
 
     std::cout << "approvals_test: all assertions passed\n";
     return 0;

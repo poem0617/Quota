@@ -96,8 +96,8 @@ async function main() {
         queue: [
           {
             id: 'req-ui-1',
-            source: 'codex',
-            tool: 'Bash',
+            provider: 'codex',
+            reason: 'Bash',
             cwd: 'C:/Projects/Quota',
             command: 'git status',
           },

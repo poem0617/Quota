@@ -12,12 +12,15 @@ using HINSTANCE = void*;
 using HWND = void*;
 #endif
 
+#include "approvals/server.h"
 #include "glass_capture.h"
 #include "ipc_protocol.h"
 #include "otlp_receiver.h"
 #include "prefs_store.h"
 #include "providers.h"
 
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -44,12 +47,19 @@ private:
     void handle_web_message(std::string_view utf8_json);
     void push_state_to_ui();
     void apply_topmost();
+    void apply_region_message(std::string_view utf8_json);
+    void snap_to_nearest_edge();
+    void deliver_pending_glass_frame();
     std::wstring load_embedded_ui_html() const;
     std::wstring data_dir_wide() const;
 
+    Microsoft::WRL::ComPtr<ICoreWebView2Environment> webview_env_;
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> webview_controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     bool tray_added_{false};
+    std::mutex pending_mu_;
+    std::string pending_queue_json_;
+    std::optional<GlassFrame> pending_glass_frame_;
 #endif
 
     HINSTANCE instance_{nullptr};
@@ -58,6 +68,7 @@ private:
     ProviderManager providers_{};
     OtlpReceiver otlp_{};
     GlassCapture glass_{};
+    approvals::ApprovalServer approvals_{};
 };
 
 }  // namespace quota

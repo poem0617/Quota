@@ -8,11 +8,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(quota_approvals STATIC
     src/protocol.cpp
     src/pipe_channel.cpp
+    src/pipe_server.cpp
 )
 
 target_include_directories(quota_approvals PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
+
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(quota_approvals PUBLIC Threads::Threads)
+endif()
 
 if(MSVC)
     target_compile_options(quota_approvals PRIVATE /W4 /utf-8 /permissive-)
