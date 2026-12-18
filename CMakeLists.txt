@@ -32,6 +32,23 @@ else()
     target_compile_options(quota_otlp PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# Portable provider collectors & UI state serializer
+add_library(quota_providers STATIC
+    src/providers.cpp
+)
+target_include_directories(quota_providers PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(quota_providers PUBLIC quota_otlp)
+if(WIN32)
+    target_link_libraries(quota_providers PRIVATE winhttp advapi32)
+endif()
+if(MSVC)
+    target_compile_options(quota_providers PRIVATE /W4 /utf-8 /permissive-)
+else()
+    target_compile_options(quota_providers PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(QUOTA_BUILD_TESTS)
     enable_testing()
     add_executable(otlp_test tests/otlp_test.cpp)
@@ -40,6 +57,10 @@ if(QUOTA_BUILD_TESTS)
         target_link_libraries(otlp_test PRIVATE ws2_32)
     endif()
     add_test(NAME otlp_test COMMAND otlp_test)
+
+    add_executable(providers_test tests/providers_test.cpp)
+    target_link_libraries(providers_test PRIVATE quota_providers)
+    add_test(NAME providers_test COMMAND providers_test)
 endif()
 
 if(QUOTA_BUILD_GUI)
@@ -53,7 +74,6 @@ if(QUOTA_BUILD_GUI)
     add_executable(Quota WIN32
         src/main.cpp
         src/app_window.cpp
-        src/providers.cpp
         src/glass_capture.cpp
         resources/Quota.rc
     )
@@ -67,6 +87,7 @@ if(QUOTA_BUILD_GUI)
     target_link_libraries(Quota PRIVATE
         quota_approvals
         quota_otlp
+        quota_providers
         "${WEBVIEW2_SDK_DIR}/build/native/x64/WebView2LoaderStatic.lib"
         user32
         shell32
