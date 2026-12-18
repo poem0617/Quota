@@ -2,12 +2,21 @@
 #include "otlp_receiver.h"
 #include "providers.h"
 
-#include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+
+#define CHECK(expr)                                                                     \
+    do {                                                                                \
+        if (!(expr)) {                                                                  \
+            std::cerr << "CHECK failed at " << __FILE__ << ":" << __LINE__ << ": "      \
+                      << #expr << "\n";                                                 \
+            std::exit(1);                                                               \
+        }                                                                               \
+    } while (0)
 
 using namespace quota;
 
@@ -32,13 +41,13 @@ int main() {
         {"date": "2026-12-17", "tokens": 800}
       ]
     })";
-    assert(ProviderManager::parse_codex_usage_json(codex_json, now, codex));
-    assert(codex.metrics.size() == 2);
-    assert(std::fabs(codex.metrics[0].value - 82.0) < 1e-6);
-    assert(std::fabs(codex.metrics[1].value - 62.5) < 1e-6);
-    assert(codex.daily.size() == 7);
-    assert(codex.daily.front().date == "2026-12-11");
-    assert(codex.daily.back().tokens == 800);
+    CHECK(ProviderManager::parse_codex_usage_json(codex_json, now, codex));
+    CHECK(codex.metrics.size() == 2);
+    CHECK(std::fabs(codex.metrics[0].value - 82.0) < 1e-6);
+    CHECK(std::fabs(codex.metrics[1].value - 62.5) < 1e-6);
+    CHECK(codex.daily.size() == 7);
+    CHECK(codex.daily.front().date == "2026-12-11");
+    CHECK(codex.daily.back().tokens == 800);
 
     // 2. Antigravity (`agy usage --json`) parser
     ipc::ProviderState agy;
@@ -48,10 +57,10 @@ int main() {
         { "group": "flash", "label": "Gemini Flash", "remaining_percent": 94, "reset": 1797630000 }
       ]
     })";
-    assert(ProviderManager::parse_antigravity_usage_json(agy_json, now, agy));
-    assert(agy.metrics.size() == 2);
-    assert(std::fabs(agy.metrics[0].value - 75.0) < 1e-6);
-    assert(std::fabs(agy.metrics[1].value - 94.0) < 1e-6);
+    CHECK(ProviderManager::parse_antigravity_usage_json(agy_json, now, agy));
+    CHECK(agy.metrics.size() == 2);
+    CHECK(std::fabs(agy.metrics[0].value - 75.0) < 1e-6);
+    CHECK(std::fabs(agy.metrics[1].value - 94.0) < 1e-6);
 
     // 3. DeepSeek `/user/balance` parser
     ipc::ProviderState ds;
@@ -61,10 +70,10 @@ int main() {
         { "currency": "CNY", "total_balance": "42.50", "granted_balance": "0.00", "topped_up_balance": "42.50" }
       ]
     })";
-    assert(ProviderManager::parse_deepseek_balance_json(ds_json, now, ds));
-    assert(ds.metrics.size() == 1);
-    assert(ds.metrics[0].unit == "¥");
-    assert(std::fabs(ds.metrics[0].value - 42.5) < 1e-6);
+    CHECK(ProviderManager::parse_deepseek_balance_json(ds_json, now, ds));
+    CHECK(ds.metrics.size() == 1);
+    CHECK(ds.metrics[0].unit == "¥");
+    CHECK(std::fabs(ds.metrics[0].value - 42.5) < 1e-6);
 
     // 4. Full ProviderManager refresh_all() with mocked transports + OtlpReceiver + state JSON serializer
     const auto codex_file = std::filesystem::temp_directory_path() / "quota_codex_test.json";
@@ -79,45 +88,79 @@ int main() {
     const std::string otlp_body =
         R"({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"claude_code.token.usage","sum":{"aggregationTemporality":1,"dataPoints":[{"timeUnixNano":")" +
         std::to_string((now - 10) * 1'000'000'000LL) + R"(","asInt":"5000"}]}}]}]}]})";
-    assert(otlp.handle_http_request("POST", "/v1/metrics", {{"x-quota-key", key}}, otlp_body, now).http_status == 200);
+    CHECK(otlp.handle_http_request("POST", "/v1/metrics", {{"x-quota-key", key}}, otlp_body, now).http_status == 200);
 
     ProviderManager pm;
     pm.set_otlp_receiver(&otlp);
     pm.set_codex_snapshot_path(codex_file.string());
     pm.set_exec_command_for_testing([&](std::string_view cmd) -> CommandResult {
-        assert(cmd == "agy usage --json");
+        CHECK(cmd == "agy usage --json");
         return {0, agy_json, ""};
     });
     pm.set_http_get_for_testing([&](std::string_view url, std::string_view bearer) -> HttpResponse {
-        assert(url == "https://api.deepseek.com/user/balance");
-        assert(bearer == "sk-test-deepseek");
+        CHECK(url == "https://api.deepseek.com/user/balance");
+        CHECK(bearer == "sk-test-deepseek");
         return {200, ds_json, ""};
     });
-    assert(pm.save_deepseek_key("sk-test-deepseek"));
+    CHECK(pm.save_deepseek_key("sk-test-deepseek"));
     pm.refresh_all();
 
     // Verify all 4 provider states populated cleanly
-    assert(!pm.states()[0].failed && pm.states()[0].metrics.size() == 2);
-    assert(!pm.states()[1].failed && pm.states()[1].daily.size() == 1 && pm.states()[1].daily[0].tokens == 5000);
-    assert(!pm.states()[2].failed && pm.states()[2].metrics.size() == 2);
-    assert(!pm.states()[3].failed && pm.states()[3].metrics.size() == 1);
+    CHECK(!pm.states()[0].failed && pm.states()[0].metrics.size() == 2);
+    CHECK(!pm.states()[1].failed && pm.states()[1].daily.size() == 1 && pm.states()[1].daily[0].tokens == 5000);
+    CHECK(!pm.states()[2].failed && pm.states()[2].metrics.size() == 2);
+    CHECK(!pm.states()[3].failed && pm.states()[3].metrics.size() == 1);
 
-    // Verify serialized state message is valid JSON matching ui/index.html schema
+    // Verify serialized state message is valid JSON matching ui/index.html schema (including 24-slot hourly)
     const std::string state_msg = pm.serialize_state_message_json(true);
     json::Value parsed;
-    assert(json::parse(state_msg, parsed) && parsed.is_object());
-    assert(parsed.find("type")->as_string() == "state");
-    assert(parsed.find("key")->as_bool() == true);
-    assert(parsed.find("usage")->as_bool() == true);
-    assert(parsed.find("data")->as_array().size() == 4);
+    CHECK(json::parse(state_msg, parsed) && parsed.is_object());
+    CHECK(parsed.find("type")->as_string() == "state");
+    CHECK(parsed.find("key")->as_bool() == true);
+    CHECK(parsed.find("usage")->as_bool() == true);
+    CHECK(parsed.find("data")->as_array().size() == 4);
+    const auto& ds_metrics = parsed.find("data")->as_array()[3].find("metrics")->as_array();
+    CHECK(ds_metrics[0].find("hourly")->as_array().size() == 24);
+    CHECK(std::fabs(ds_metrics[0].find("hourly")->as_array()[23].as_number() - 42.5) < 1e-6);
+
+    // 5. Codex ~/.codex/sessions/*.jsonl auto-discovery + low-quota alert deduplication
+    const auto codex_dir = std::filesystem::temp_directory_path() / "quota_codex_home_test";
+    const auto sessions_dir = codex_dir / "sessions" / "2026" / "12" / "18";
+    std::error_code ec;
+    std::filesystem::remove_all(codex_dir, ec);
+    std::filesystem::create_directories(sessions_dir, ec);
+    {
+        std::ofstream out(sessions_dir / "rollout-1.jsonl", std::ios::trunc);
+        out << R"({"timestamp":"2026-12-18T14:00:00Z","payload":{"rate_limits":{"primary":{"used_percent":85,"resets_at":1797615000},"secondary":{"used_percent":30,"resets_at":1798200000}},"info":{"total_token_usage":{"total_tokens":4321}}}})" << "\n";
+    }
+
+    ProviderManager pm2;
+    pm2.set_data_dir(codex_dir);
+    pm2.set_codex_home_for_testing(codex_dir);
+    pm2.refresh_one(ipc::ProviderId::Codex);
+    CHECK(!pm2.states()[0].failed);
+    CHECK(pm2.states()[0].metrics.size() == 2);
+    CHECK(std::fabs(pm2.states()[0].metrics[0].value - 15.0) < 1e-6);  // 100 - 85 = 15% remaining
+    CHECK(pm2.states()[0].daily.size() == 1 && pm2.states()[0].daily[0].tokens == 4321);
+    CHECK(std::filesystem::exists(codex_dir / "history-v1.json"));
+
+    // Low-quota alert fires once for <= 20% remaining, then deduplicates
+    const auto alerts1 = pm2.collect_new_alerts(now);
+    CHECK(alerts1.size() == 1);
+    CHECK(alerts1[0].provider == ipc::ProviderId::Codex);
+    const auto alerts2 = pm2.collect_new_alerts(now);
+    CHECK(alerts2.empty());
+
+    pm2.clear_history();
+    CHECK(!std::filesystem::exists(codex_dir / "history-v1.json"));
 
     // Deleting key clears DeepSeek state
-    assert(pm.delete_deepseek_key());
-    assert(!pm.has_deepseek_key());
-    assert(pm.states()[3].metrics.empty());
+    CHECK(pm.delete_deepseek_key());
+    CHECK(!pm.has_deepseek_key());
+    CHECK(pm.states()[3].metrics.empty());
 
-    std::error_code ec;
     std::filesystem::remove(codex_file, ec);
+    std::filesystem::remove_all(codex_dir, ec);
 
     std::cout << "providers_test: all assertions passed\n";
     return 0;

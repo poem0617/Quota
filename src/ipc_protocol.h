@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,7 +38,7 @@ enum class ProviderId : int {
 //   - optics { enable }, consumed { epoch }
 //   - key { value }, focusKeyInput, forget { i }
 //   - decision { id, allow }
-//   - refresh { i }, external { i }, hide { i }, exit { i }, usageGuide { i }
+//   - refresh { i }, external { i }, guide, usage, usageGuide, clear, hide, exit
 //
 // SharedBuffer (window.chrome.webview sharedbufferreceived):
 //   - additionalData: { epoch: number, dims: [[railW, railH], [sheetW, sheetH]] }
@@ -48,6 +50,7 @@ struct Metric {
     double value{0.0};
     std::string unit;          // "%" or currency / count
     std::int64_t reset{0};     // Unix timestamp (seconds), 0 if none
+    std::array<std::optional<double>, 24> hourly{};  // 24h rolling hourly observations (index 23 = current hour)
 };
 
 struct DailyUsage {

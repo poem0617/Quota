@@ -46,6 +46,10 @@ private:
     void post_json_to_ui(std::string_view utf8_json);
     void handle_web_message(std::string_view utf8_json);
     void push_state_to_ui();
+    void check_and_notify_alerts();
+    void show_tray_notification(std::string_view title_utf8, std::string_view body_utf8);
+    void open_external_url(int provider_index);
+    void open_local_doc(const wchar_t* filename) const;
     void apply_topmost();
     void apply_region_message(std::string_view utf8_json);
     void snap_to_nearest_edge();

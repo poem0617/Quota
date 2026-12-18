@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -51,7 +53,68 @@ std::string format_number_compact(double v) {
     return std::string(buf);
 }
 
+std::string provider_display_name(ipc::ProviderId id) {
+    switch (id) {
+        case ipc::ProviderId::Codex: return "Codex";
+        case ipc::ProviderId::ClaudeCode: return "Claude Code";
+        case ipc::ProviderId::Antigravity: return "Antigravity";
+        case ipc::ProviderId::DeepSeek: return "DeepSeek";
+    }
+    return "Quota";
+}
+
+std::string make_metric_key(ipc::ProviderId id, const ipc::Metric& m) {
+    return std::to_string(static_cast<int>(id)) + ":" + m.group + ":" + m.label;
+}
+
+std::string env_var_utf8(const char* name) {
+#ifdef _WIN32
+    char* val = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val) {
+        std::string s(val);
+        std::free(val);
+        return s;
+    }
+    return {};
+#else
+    const char* val = std::getenv(name);
+    return val ? std::string(val) : std::string{};
+#endif
+}
+
+std::string format_local_date(std::int64_t unix_sec) {
+    std::time_t tt = static_cast<std::time_t>(unix_sec);
+    std::tm tm_local{};
+#ifdef _WIN32
+    localtime_s(&tm_local, &tt);
+#else
+    localtime_r(&tt, &tm_local);
+#endif
+    char buf[40]{};
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                  tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday);
+    return std::string(buf);
+}
+
 }  // namespace
+
+void ProviderManager::set_data_dir(std::filesystem::path dir) {
+    data_dir_ = std::move(dir);
+}
+
+std::filesystem::path ProviderManager::resolve_codex_home() const {
+    if (!codex_home_override_.empty()) return codex_home_override_;
+    const std::string codex_home = env_var_utf8("CODEX_HOME");
+    if (!codex_home.empty()) return std::filesystem::path(codex_home);
+#ifdef _WIN32
+    const std::string home = env_var_utf8("USERPROFILE");
+#else
+    const std::string home = env_var_utf8("HOME");
+#endif
+    if (home.empty()) return {};
+    return std::filesystem::path(home) / ".codex";
+}
 
 bool ProviderManager::parse_codex_usage_json(std::string_view json_text, std::int64_t now_sec,
                                              ipc::ProviderState& out) {
@@ -80,7 +143,7 @@ bool ProviderManager::parse_codex_usage_json(std::string_view json_text, std::in
         if (!json::as_int64(win->find("resets_at"), reset)) {
             json::as_int64(win->find("reset"), reset);
         }
-        next.metrics.push_back(ipc::Metric{group, label, remaining, "%", reset});
+        next.metrics.push_back(ipc::Metric{group, label, remaining, "%", reset, {}});
     };
 
     const json::Value* rl = root.find("rate_limits");
@@ -108,6 +171,111 @@ bool ProviderManager::parse_codex_usage_json(std::string_view json_text, std::in
         return false;
     }
 
+    out = std::move(next);
+    return true;
+}
+
+bool ProviderManager::parse_codex_sessions_dir(const std::filesystem::path& sessions_dir,
+                                               std::int64_t now_sec,
+                                               ipc::ProviderState& out) {
+    std::error_code ec;
+    if (sessions_dir.empty() || !std::filesystem::exists(sessions_dir, ec)) {
+        return false;
+    }
+
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    for (auto it = std::filesystem::recursive_directory_iterator(sessions_dir, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        if (it->path().extension() == ".jsonl") {
+            files.emplace_back(it->last_write_time(ec), it->path());
+        }
+    }
+    if (files.empty()) return false;
+
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    if (files.size() > 32) files.resize(32);
+
+    ipc::ProviderState next;
+    next.updated = now_sec;
+    std::map<std::string, std::int64_t> daily_totals;
+    bool got_rate_limits = false;
+
+    for (const auto& [mtime, path] : files) {
+        (void)mtime;
+        std::ifstream in(path);
+        if (!in) continue;
+
+        std::string line;
+        std::int64_t session_max_tokens = 0;
+        std::string session_date;
+        std::vector<ipc::Metric> file_metrics;
+
+        while (std::getline(in, line)) {
+            if (line.find("rate_limits") == std::string::npos &&
+                line.find("total_token_usage") == std::string::npos) {
+                continue;
+            }
+            json::Value row;
+            if (!json::parse(line, row) || !row.is_object()) continue;
+
+            // Optional ISO timestamp prefix YYYY-MM-DD
+            if (const auto* ts = row.find("timestamp"); ts && ts->is_string() && ts->as_string().size() >= 10) {
+                session_date = ts->as_string().substr(0, 10);
+            }
+
+            const json::Value* payload = row.find("payload");
+            if (!payload || !payload->is_object()) payload = &row;
+
+            if (const auto* rl = payload->find("rate_limits"); rl && rl->is_object()) {
+                file_metrics.clear();
+                auto read_win = [&](const json::Value* w, const std::string& g, const std::string& l) {
+                    if (!w || !w->is_object()) return;
+                    double val = 0.0;
+                    double rem = -1.0;
+                    if (json::as_double(w->find("remaining_percent"), val)) rem = clamp_pct(val);
+                    else if (json::as_double(w->find("used_percent"), val)) rem = clamp_pct(100.0 - val);
+                    else return;
+                    std::int64_t reset = 0;
+                    if (!json::as_int64(w->find("resets_at"), reset)) json::as_int64(w->find("reset"), reset);
+                    file_metrics.push_back(ipc::Metric{g, l, rem, "%", reset, {}});
+                };
+                read_win(rl->find("primary"), "5h", "5 小时窗口");
+                read_win(rl->find("secondary"), "7d", "7 天窗口");
+            }
+
+            if (const auto* info = payload->find("info"); info && info->is_object()) {
+                if (const auto* total = info->find("total_token_usage"); total && total->is_object()) {
+                    std::int64_t tok = 0;
+                    if (json::as_int64(total->find("total_tokens"), tok) && tok > session_max_tokens) {
+                        session_max_tokens = tok;
+                    }
+                }
+            }
+        }
+
+        if (!got_rate_limits && !file_metrics.empty()) {
+            next.metrics = std::move(file_metrics);
+            got_rate_limits = true;
+        }
+        if (session_max_tokens > 0) {
+            if (session_date.empty()) session_date = format_local_date(now_sec);
+            daily_totals[session_date] += session_max_tokens;
+        }
+    }
+
+    for (const auto& [d, tok] : daily_totals) {
+        next.daily.push_back(ipc::DailyUsage{d, tok});
+    }
+    if (next.daily.size() > 7) {
+        next.daily.erase(next.daily.begin(),
+                         next.daily.begin() + static_cast<std::ptrdiff_t>(next.daily.size() - 7));
+    }
+
+    if (next.metrics.empty() && next.daily.empty()) return false;
     out = std::move(next);
     return true;
 }
@@ -158,7 +326,7 @@ bool ProviderManager::parse_antigravity_usage_json(std::string_view json_text, s
             if (!json::as_int64(item.find("reset"), reset)) {
                 json::as_int64(item.find("reset_at"), reset);
             }
-            next.metrics.push_back(ipc::Metric{group, label, pct, "%", reset});
+            next.metrics.push_back(ipc::Metric{group, label, pct, "%", reset, {}});
         }
     }
 
@@ -199,7 +367,7 @@ bool ProviderManager::parse_deepseek_balance_json(std::string_view json_text, st
             continue;
         }
         const std::string sym = currency_symbol(cur->as_string());
-        next.metrics.push_back(ipc::Metric{"api", "账户余额 (" + cur->as_string() + ")", total, sym, 0});
+        next.metrics.push_back(ipc::Metric{"api", "账户余额 (" + cur->as_string() + ")", total, sym, 0, {}});
     }
 
     if (next.metrics.empty()) {
@@ -210,6 +378,143 @@ bool ProviderManager::parse_deepseek_balance_json(std::string_view json_text, st
 
     out = std::move(next);
     return true;
+}
+
+void ProviderManager::load_history() {
+    if (data_dir_.empty()) return;
+    std::ifstream in(data_dir_ / "history-v1.json");
+    if (!in) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    json::Value root;
+    if (!json::parse(ss.str(), root) || !root.is_object()) return;
+
+    hourly_history_.clear();
+    const std::int64_t min_hour = (current_unix_sec() / 3600) - 24;
+    if (const auto* series = root.find("series"); series && series->is_object()) {
+        for (const auto& [mkey, buckets] : series->as_object()) {
+            if (!buckets.is_object()) continue;
+            for (const auto& [hstr, val] : buckets.as_object()) {
+                char* endp = nullptr;
+                const std::int64_t h = std::strtoll(hstr.c_str(), &endp, 10);
+                double v = 0.0;
+                if (endp && *endp == '\0' && h >= min_hour && json::as_double(&val, v)) {
+                    hourly_history_[mkey][h] = v;
+                }
+            }
+        }
+    }
+}
+
+void ProviderManager::save_history() const {
+    if (data_dir_.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(data_dir_, ec);
+
+    const auto tmp = data_dir_ / "history-v1.json.tmp";
+    const auto dst = data_dir_ / "history-v1.json";
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) return;
+
+    out << "{\n  \"version\": 1,\n  \"series\": {\n";
+    bool first_series = true;
+    for (const auto& [mkey, buckets] : hourly_history_) {
+        if (buckets.empty()) continue;
+        if (!first_series) out << ",\n";
+        first_series = false;
+        out << "    " << json::escape_string(mkey) << ": {";
+        bool first_b = true;
+        for (const auto& [h, v] : buckets) {
+            if (!first_b) out << ", ";
+            first_b = false;
+            out << "\"" << h << "\": " << format_number_compact(v);
+        }
+        out << "}";
+    }
+    out << "\n  }\n}\n";
+    out.close();
+
+    std::filesystem::rename(tmp, dst, ec);
+}
+
+void ProviderManager::clear_history() {
+    hourly_history_.clear();
+    alerted_windows_.clear();
+    for (auto& st : states_) {
+        for (auto& m : st.metrics) {
+            m.hourly.fill(std::nullopt);
+        }
+    }
+    if (!data_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(data_dir_ / "history-v1.json", ec);
+    }
+}
+
+void ProviderManager::record_hourly_observations(ipc::ProviderId id, std::int64_t now_sec) {
+    const auto idx = static_cast<std::size_t>(id);
+    if (idx >= states_.size()) return;
+    const std::int64_t cur_hour = now_sec / 3600;
+    const std::int64_t min_hour = cur_hour - 23;
+    bool changed = false;
+
+    for (const auto& m : states_[idx].metrics) {
+        const std::string key = make_metric_key(id, m);
+        auto& buckets = hourly_history_[key];
+        buckets[cur_hour] = m.value;
+        for (auto it = buckets.begin(); it != buckets.end();) {
+            if (it->first < min_hour) it = buckets.erase(it);
+            else ++it;
+        }
+        changed = true;
+    }
+
+    if (changed) save_history();
+}
+
+void ProviderManager::populate_hourly_arrays(ipc::ProviderId id, std::int64_t now_sec) {
+    const auto idx = static_cast<std::size_t>(id);
+    if (idx >= states_.size()) return;
+    const std::int64_t cur_hour = now_sec / 3600;
+
+    for (auto& m : states_[idx].metrics) {
+        m.hourly.fill(std::nullopt);
+        auto it = hourly_history_.find(make_metric_key(id, m));
+        if (it == hourly_history_.end()) continue;
+        for (std::size_t slot = 0; slot < 24; ++slot) {
+            const std::int64_t target_hour = cur_hour - static_cast<std::int64_t>(23 - slot);
+            auto bit = it->second.find(target_hour);
+            if (bit != it->second.end()) {
+                m.hourly[slot] = bit->second;
+            }
+        }
+    }
+}
+
+std::vector<QuotaAlert> ProviderManager::collect_new_alerts(std::int64_t now_sec) {
+    const std::int64_t now = now_sec > 0 ? now_sec : current_unix_sec();
+    std::vector<QuotaAlert> alerts;
+
+    for (std::size_t i = 0; i < states_.size(); ++i) {
+        const auto pid = static_cast<ipc::ProviderId>(i);
+        const auto& st = states_[i];
+        if (st.failed) continue;
+        for (const auto& m : st.metrics) {
+            if (m.unit != "%") continue;
+            if (m.reset > 0 && m.reset <= now) continue;
+            if (m.value > kLowQuotaAlertPercent) continue;
+
+            const std::string alert_key = make_metric_key(pid, m) + "@" + std::to_string(m.reset);
+            if (alerted_windows_.insert(alert_key).second) {
+                QuotaAlert a;
+                a.provider = pid;
+                a.title = provider_display_name(pid) + " 额度偏低";
+                a.body = m.label + " 仅剩 " + format_number_compact(m.value) + "%";
+                alerts.push_back(std::move(a));
+            }
+        }
+    }
+    return alerts;
 }
 
 bool ProviderManager::save_deepseek_key(const std::string& api_key) {
@@ -257,7 +562,6 @@ bool ProviderManager::load_deepseek_key() {
 HttpResponse ProviderManager::default_http_get(std::string_view url, std::string_view bearer_token) const {
     if (http_get_) return http_get_(url, bearer_token);
 #ifdef _WIN32
-    // Minimal WinHTTP HTTPS GET for https://api.deepseek.com/user/balance
     (void)url;
     HINTERNET hSession = WinHttpOpen(L"QuotaMonitor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -361,16 +665,27 @@ void ProviderManager::refresh_one(ipc::ProviderId id) {
 void ProviderManager::refresh_codex(std::int64_t now_sec) {
     auto& st = states_[static_cast<std::size_t>(ipc::ProviderId::Codex)];
     st.busy = true;
+    bool ok = false;
+
     if (!codex_snapshot_path_.empty()) {
         std::ifstream in(codex_snapshot_path_);
         if (in) {
             std::ostringstream ss;
             ss << in.rdbuf();
-            parse_codex_usage_json(ss.str(), now_sec, st);
-        } else {
-            st.failed = true;
-            st.error = "codex snapshot unreadable";
+            ok = parse_codex_usage_json(ss.str(), now_sec, st);
         }
+    }
+
+    if (!ok) {
+        const auto codex_home = resolve_codex_home();
+        if (!codex_home.empty()) {
+            ok = parse_codex_sessions_dir(codex_home / "sessions", now_sec, st);
+        }
+    }
+
+    if (ok) {
+        record_hourly_observations(ipc::ProviderId::Codex, now_sec);
+        populate_hourly_arrays(ipc::ProviderId::Codex, now_sec);
     }
     st.busy = false;
 }
@@ -391,8 +706,10 @@ void ProviderManager::refresh_antigravity(std::int64_t now_sec) {
     auto& st = states_[static_cast<std::size_t>(ipc::ProviderId::Antigravity)];
     st.busy = true;
     const CommandResult res = default_exec_command("agy usage --json");
-    if (res.exit_code == 0 && !res.stdout_text.empty()) {
-        parse_antigravity_usage_json(res.stdout_text, now_sec, st);
+    if (res.exit_code == 0 && !res.stdout_text.empty() &&
+        parse_antigravity_usage_json(res.stdout_text, now_sec, st)) {
+        record_hourly_observations(ipc::ProviderId::Antigravity, now_sec);
+        populate_hourly_arrays(ipc::ProviderId::Antigravity, now_sec);
     } else {
         st.failed = true;
         st.error = res.error.empty() ? "agy usage --json failed" : res.error;
@@ -410,8 +727,10 @@ void ProviderManager::refresh_deepseek(std::int64_t now_sec) {
     }
     st.busy = true;
     const HttpResponse resp = default_http_get("https://api.deepseek.com/user/balance", deepseek_key_);
-    if (resp.status == 200 && !resp.body.empty()) {
-        parse_deepseek_balance_json(resp.body, now_sec, st);
+    if (resp.status == 200 && !resp.body.empty() &&
+        parse_deepseek_balance_json(resp.body, now_sec, st)) {
+        record_hourly_observations(ipc::ProviderId::DeepSeek, now_sec);
+        populate_hourly_arrays(ipc::ProviderId::DeepSeek, now_sec);
     } else {
         st.failed = true;
         st.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
@@ -438,7 +757,17 @@ std::string ProviderManager::serialize_state_message_json(bool usage_on) const {
                << ",\"label\":" << json::escape_string(m.label)
                << ",\"value\":" << format_number_compact(m.value)
                << ",\"unit\":" << json::escape_string(m.unit)
-               << ",\"reset\":" << m.reset << "}";
+               << ",\"reset\":" << m.reset
+               << ",\"hourly\":[";
+            for (std::size_t h = 0; h < 24; ++h) {
+                if (h > 0) ss << ",";
+                if (m.hourly[h].has_value()) {
+                    ss << format_number_compact(*m.hourly[h]);
+                } else {
+                    ss << "null";
+                }
+            }
+            ss << "]}";
         }
         ss << "],\"daily\":[";
         for (std::size_t j = 0; j < st.daily.size(); ++j) {

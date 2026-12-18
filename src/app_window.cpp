@@ -92,6 +92,8 @@ bool AppWindow::initialize() {
         otlp_.set_data_dir(std::filesystem::path(dir));
         prefs_store_.set_data_dir(std::filesystem::path(dir));
         prefs_store_.load();
+        providers_.set_data_dir(std::filesystem::path(dir));
+        providers_.load_history();
     }
     providers_.set_otlp_receiver(&otlp_);
     providers_.load_deepseek_key();
@@ -299,6 +301,47 @@ void AppWindow::post_json_to_ui(std::string_view utf8_json) {
 
 void AppWindow::push_state_to_ui() {
     post_json_to_ui(providers_.serialize_state_message_json(otlp_.is_running()));
+    check_and_notify_alerts();
+}
+
+void AppWindow::check_and_notify_alerts() {
+    if (!prefs_store_.prefs().alerts) return;
+    for (const auto& a : providers_.collect_new_alerts()) {
+        show_tray_notification(a.title, a.body);
+    }
+}
+
+void AppWindow::show_tray_notification(std::string_view title_utf8, std::string_view body_utf8) {
+    if (!tray_added_ || !hwnd_) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    const std::wstring wt = utf8_to_wide(title_utf8);
+    const std::wstring wb = utf8_to_wide(body_utf8);
+    lstrcpynW(nid.szInfoTitle, wt.c_str(), ARRAYSIZE(nid.szInfoTitle));
+    lstrcpynW(nid.szInfo, wb.c_str(), ARRAYSIZE(nid.szInfo));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void AppWindow::open_external_url(int provider_index) {
+    static constexpr const wchar_t* kUrls[4] = {
+        L"https://chatgpt.com/codex",
+        L"https://maofei.ai",
+        L"https://antigravity.google",
+        L"https://platform.deepseek.com",
+    };
+    if (provider_index < 0 || provider_index >= 4) return;
+    ShellExecuteW(nullptr, L"open", kUrls[provider_index], nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void AppWindow::open_local_doc(const wchar_t* filename) const {
+    wchar_t exe_path[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) return;
+    const std::filesystem::path doc = std::filesystem::path(exe_path).parent_path() / filename;
+    ShellExecuteW(nullptr, L"open", doc.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void AppWindow::apply_topmost() {
@@ -485,10 +528,26 @@ void AppWindow::handle_web_message(std::string_view utf8_json) {
         post_json_to_ui(std::string(R"({"type":"usage","on":)") + (otlp_.is_running() ? "true}" : "false}"));
         providers_.refresh_one(ipc::ProviderId::ClaudeCode);
         push_state_to_ui();
-    } else if (type == "clearUsage") {
+    } else if (type == "clear" || type == "clearUsage") {
+        providers_.clear_history();
         otlp_.clear();
         providers_.refresh_one(ipc::ProviderId::ClaudeCode);
         push_state_to_ui();
+    } else if (type == "external") {
+        std::int64_t idx = -1;
+        if (json::as_int64(msg.find("i"), idx)) {
+            open_external_url(static_cast<int>(idx));
+        }
+    } else if (type == "guide") {
+        open_local_doc(L"Guide.md");
+    } else if (type == "usageGuide") {
+        open_local_doc(L"Usage.md");
+    } else if (type == "focusKeyInput") {
+        if (hwnd_) SetForegroundWindow(hwnd_);
+        if (webview_controller_) {
+            webview_controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+        post_json_to_ui(R"({"type":"keyInputFocused"})");
     } else if (type == "refresh") {
         std::int64_t idx = -1;
         if (json::as_int64(msg.find("i"), idx) && idx >= 0 && idx < 4) {
